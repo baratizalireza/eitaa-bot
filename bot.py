@@ -14,7 +14,7 @@ BALE = E["BALE_TOKEN"]
 OWNER = int(E["OWNER_ID"])                       # شناسه عددی شما در بله
 ALLOWED = {int(x) for x in E.get("ALLOWED_IDS", "").split(",") if x.strip()} | {OWNER}
 EITAA_TOKEN, EITAA_CHAT = E["EITAA_TOKEN"], E["EITAA_CHAT_ID"]
-GROQ, MODEL = E["GROQ_API_KEY"], E.get("GROQ_MODEL", "llama-3.3-70b-versatile")
+GROQ, MODEL = E["GROQ_API_KEY"], E.get("GROQ_MODEL", "openai/gpt-oss-120b")
 AUTO = E.get("AUTO_PUBLISH", "true").lower() == "true"   # false = همیشه با تأیید شما
 NEWS_FEEDS = [x for x in E.get("NEWS_FEEDS", "").split(",") if x.strip()]
 NEWS_TOPIC = E.get("NEWS_TOPIC", "نیکوکاری و خیریه")
@@ -56,13 +56,15 @@ def publish(text):
 
 def ai(prompt, js=False):
     body = {"model": MODEL, "messages": [{"role": "user", "content": prompt}], "temperature": 0.4}
-    if js:
-        body["response_format"] = {"type": "json_object"}
     r = requests.post("https://api.groq.com/openai/v1/chat/completions",
-                      headers={"Authorization": f"Bearer {GROQ}"}, json=body, timeout=90)
-    r.raise_for_status()
-    t = r.json()["choices"][0]["message"]["content"]
-    return json.loads(t) if js else t.strip()
+                      headers={"Authorization": f"Bearer {GROQ}"}, json=body, timeout=120)
+    if not r.ok:
+        raise RuntimeError(f"Groq {r.status_code}: {r.text[:300]}")
+    t = r.json()["choices"][0]["message"]["content"].strip()
+    if js:
+        m = re.search(r"\{.*\}", t, re.S)   # استخراج JSON از میان متن
+        return json.loads(m.group(0))
+    return t
 
 def deliver(text, force_review=False, note=None):
     """خودکار منتشر کن، یا برای تأیید به مالک بفرست."""

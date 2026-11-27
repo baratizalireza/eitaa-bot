@@ -48,11 +48,21 @@ def tell_owner(text, buttons=None):
     return bale("sendMessage", **p)
 
 def publish(text):
-    r = requests.post(f"https://eitaayar.ir/api/{EITAA_TOKEN}/sendMessage",
-                      data={"chat_id": EITAA_CHAT, "text": text}, timeout=40)
-    ok = r.ok and ('"ok":true' in r.text.replace(" ", "").lower() or '"status":"ok"' in r.text.replace(" ", "").lower() or r.status_code == 200)
-    print("eitaa:", r.status_code, r.text[:200])
-    return ok
+    """ارسال به ایتا. خروجی: (موفق؟, پاسخ خام ایتایار)"""
+    try:
+        r = requests.post(f"https://eitaayar.ir/api/{EITAA_TOKEN}/sendMessage",
+                          data={"chat_id": EITAA_CHAT, "text": text, "title": text[:40]}, timeout=40)
+        raw = f"HTTP {r.status_code}: {r.text[:300]}"
+        try:
+            j = r.json()
+            flag = j.get("ok", j.get("status", j.get("success")))
+            ok = r.ok and flag in (True, "ok", "OK", "success", 1, "true")
+        except Exception:
+            ok = False
+    except Exception as ex:
+        ok, raw = False, f"خطای اتصال: {ex}"
+    print("eitaa:", raw)
+    return ok, raw
 
 def ai(prompt, js=False):
     body = {"model": MODEL, "messages": [{"role": "user", "content": prompt}], "temperature": 0.4}
@@ -71,10 +81,8 @@ def deliver(text, force_review=False, note=None):
     if note:
         tell_owner(note)
     if AUTO and not force_review:
-        if publish(text):
-            tell_owner("✅ در کانال منتشر شد:\n\n" + text[:300])
-        else:
-            tell_owner("❌ انتشار در ایتا ناموفق بود. توکن/شناسه کانال را بررسی کنید.")
+        ok, raw = publish(text)
+        tell_owner(("✅ ایتایار تأیید کرد." if ok else "❌ انتشار در ایتا ناموفق بود.") + f"\nپاسخ ایتایار:\n{raw}")
     else:
         tell_owner(text, [{"text": "✅ انتشار", "callback_data": "ok"},
                           {"text": "❌ رد", "callback_data": "no"}])
@@ -113,7 +121,8 @@ def poll():
                 draft = cq["message"].get("text", "")
                 bale("answerCallbackQuery", callback_query_id=cq["id"])
                 if cq["data"] == "ok" and draft:
-                    tell_owner("✅ منتشر شد." if publish(draft) else "❌ انتشار ناموفق بود.")
+                    ok, raw = publish(draft)
+                    tell_owner(("✅ ایتایار تأیید کرد." if ok else "❌ انتشار در ایتا ناموفق بود.") + f"\nپاسخ ایتایار:\n{raw}")
                 else:
                     tell_owner("🗑 رد شد.")
             elif "message" in u:
@@ -140,6 +149,8 @@ def hadith():
         text = f"📖 حدیث امروز\n\n«{h['text']}»\n\n📚 منبع: {h['source']}\n\n{FOOTER}"
         st["used"].append(h["id"]); save(st)
         deliver(text)
+    elif E.get("HADITH_AI_FALLBACK", "false").lower() != "true":
+        tell_owner("ℹ️ فهرست حدیث‌های تأییدشده (hadiths.json) خالی یا تمام شده است. برای جلوگیری از انتشار حدیث نادرست، چیزی منتشر نشد. لطفاً حدیث جدید به فهرست اضافه کنید.")
     else:       # پیشنهاد هوش مصنوعی: همیشه با تأیید دستی
         prompt = """یک حدیث معتبر و مشهور از معصومین علیهم‌السلام درباره نیکوکاری، انفاق، کمک به دیگران یا شاد کردن دل مؤمن پیشنهاد بده.
 فقط حدیثی بیاور که مطمئنی صحیح و مشهور است. متن عربی (اختیاری)، ترجمه فارسی، و منبع دقیق (کتاب، جلد، صفحه/باب) بنویس. اگر مطمئن نیستی، نیاور.

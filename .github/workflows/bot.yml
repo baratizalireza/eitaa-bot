@@ -1,0 +1,40 @@
+name: eitaa-admin-bot
+on:
+  schedule:
+    - cron: "*/5 * * * *"     # هر ۵ دقیقه: بررسی پیام‌ها
+    - cron: "30 2 * * *"      # ساعت ۶:۰۰ صبح تهران: حدیث و خبر
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: bot
+  cancel-in-progress: false
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    env:
+      BALE_TOKEN: ${{ secrets.BALE_TOKEN }}
+      OWNER_ID: ${{ secrets.OWNER_ID }}
+      ALLOWED_IDS: ${{ secrets.ALLOWED_IDS }}
+      EITAA_TOKEN: ${{ secrets.EITAA_TOKEN }}
+      EITAA_CHAT_ID: ${{ secrets.EITAA_CHAT_ID }}
+      GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+      AUTO_PUBLISH: ${{ vars.AUTO_PUBLISH || 'true' }}
+      NEWS_FEEDS: ${{ vars.NEWS_FEEDS }}
+      NEWS_TOPIC: ${{ vars.NEWS_TOPIC }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install requests
+      - run: python bot.py poll
+      - name: حدیث و خبر روزانه
+        if: github.event.schedule == '30 2 * * *' || github.event_name == 'workflow_dispatch'
+        run: |
+          python bot.py hadith
+          python bot.py news
+      - name: ذخیره وضعیت
+        run: |
+          git config user.name bot && git config user.email bot@users.noreply.github.com
+          git add state.json
+          git diff --cached --quiet || (git commit -m "state" && git pull --rebase && git push)

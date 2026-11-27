@@ -1,0 +1,177 @@
+# -*- coding: utf-8 -*-
+"""ادمین هوشمند کانال ایتا
+python bot.py poll   -> بررسی پیام‌های رسیده در بله، تحلیل با هوش مصنوعی، انتشار یا ارسال برای تأیید
+python bot.py hadith -> حدیث روزانه
+python bot.py news   -> خبر روزانه (از RSS)
+"""
+import os, sys, json, time, re
+import xml.etree.ElementTree as ET
+from pathlib import Path
+import requests
+
+E = os.environ
+BALE = E["BALE_TOKEN"]
+OWNER = int(E["OWNER_ID"])                       # شناسه عددی شما در بله
+ALLOWED = {int(x) for x in E.get("ALLOWED_IDS", "").split(",") if x.strip()} | {OWNER}
+EITAA_TOKEN, EITAA_CHAT = E["EITAA_TOKEN"], E["EITAA_CHAT_ID"]
+GROQ, MODEL = E["GROQ_API_KEY"], E.get("GROQ_MODEL", "llama-3.3-70b-versatile")
+AUTO = E.get("AUTO_PUBLISH", "true").lower() == "true"   # false = همیشه با تأیید شما
+NEWS_FEEDS = [x for x in E.get("NEWS_FEEDS", "").split(",") if x.strip()]
+NEWS_TOPIC = E.get("NEWS_TOPIC", "نیکوکاری و خیریه")
+STATE = Path("state.json")
+
+FOOTER = "🍀 مرکز نیکوکاری و گروه جهادی امام رضا علیه‌السلام بیرجند\n═✼🍃🌹🍃✼═\n🆔 @nikokari_emam_reza"
+
+STYLE_SAMPLE = """✍️ به لطف خداوند و با همت خیر گرامی، مبلغ پنج میلیون تومان توسط آقای مهندس ....... از سجادشهر بیرجند در روز پنجشنبه، پنجم آذر ماه برای رفع مشکلات مددجویان مرکز نیکوکاری امام رضا علیه‌السلام واریز شد.
+
+🕊 از خیرین گرامی و همراهان عزیز تقاضا داریم برای شادی روح پدر آقای مهندس ....... یک فاتحه قرائت فرمایند.
+
+🌸 خدایا، به حرمتِ امام رضا علیه‌السلام و به حقِ اهل بیت علیهم‌السلام، این دستِ بخشنده را در پناه خودت نگه دار؛ برکت را مهمان خانه‌شان کن، بلا را از زندگی‌شان دور بگردان، رحمت و مغفرت را نصیب پدر مرحومشان فرمای و اجر این خدمت را در دنیا و آخرت مضاعف گردان. 🤲🌹
+
+از محبت و همراهی همه خیرین گرامی صمیمانه سپاسگزاریم. 🌸"""
+
+# ---------- ابزارها ----------
+def load():
+    return json.loads(STATE.read_text("utf-8")) if STATE.exists() else {"offset": 0, "used": [], "seen": []}
+
+def save(st):
+    STATE.write_text(json.dumps(st, ensure_ascii=False, indent=1), "utf-8")
+
+def bale(method, **p):
+    r = requests.post(f"https://tapi.bale.ai/bot{BALE}/{method}", json=p, timeout=40)
+    return r.json()
+
+def tell_owner(text, buttons=None):
+    p = {"chat_id": OWNER, "text": text}
+    if buttons:
+        p["reply_markup"] = {"inline_keyboard": [buttons]}
+    return bale("sendMessage", **p)
+
+def publish(text):
+    r = requests.post(f"https://eitaayar.ir/api/{EITAA_TOKEN}/sendMessage",
+                      data={"chat_id": EITAA_CHAT, "text": text}, timeout=40)
+    ok = r.ok and ('"ok":true' in r.text.replace(" ", "").lower() or '"status":"ok"' in r.text.replace(" ", "").lower() or r.status_code == 200)
+    print("eitaa:", r.status_code, r.text[:200])
+    return ok
+
+def ai(prompt, js=False):
+    body = {"model": MODEL, "messages": [{"role": "user", "content": prompt}], "temperature": 0.4}
+    if js:
+        body["response_format"] = {"type": "json_object"}
+    r = requests.post("https://api.groq.com/openai/v1/chat/completions",
+                      headers={"Authorization": f"Bearer {GROQ}"}, json=body, timeout=90)
+    r.raise_for_status()
+    t = r.json()["choices"][0]["message"]["content"]
+    return json.loads(t) if js else t.strip()
+
+def deliver(text, force_review=False, note=None):
+    """خودکار منتشر کن، یا برای تأیید به مالک بفرست."""
+    if note:
+        tell_owner(note)
+    if AUTO and not force_review:
+        if publish(text):
+            tell_owner("✅ در کانال منتشر شد:\n\n" + text[:300])
+        else:
+            tell_owner("❌ انتشار در ایتا ناموفق بود. توکن/شناسه کانال را بررسی کنید.")
+    else:
+        tell_owner(text, [{"text": "✅ انتشار", "callback_data": "ok"},
+                          {"text": "❌ رد", "callback_data": "no"}])
+
+# ---------- تحلیل پیام‌های دریافتی ----------
+def process_incoming(raw):
+    prompt = f"""تو دستیار ادمین یک کانال نیکوکاری هستی. پیام زیر از طرف یکی از همکاران رسیده است.
+وظیفه: اگر پیام مربوط به نیکوکاری است (واریز کمک، گزارش خدمات، نیاز مددجو، اطلاع‌رسانی خیریه و...) آن را به یک پست زیبا و رسمی برای کانال تبدیل کن؛
+در غیر این صورت relevant=false بگذار.
+قوانین سخت: هیچ مبلغ، نام، تاریخ یا مکانی را از خودت اضافه یا تغییر نده. اگر نام خیر ذکر نشده، چیزی نساز.
+شماره کارت و تلفن را فقط اگر در پیام اصلی هست نگه دار. زبان فارسی و سبک و ایموجی مشابه نمونه:
+
+--- نمونه سبک ---
+{STYLE_SAMPLE}
+--- پایان نمونه ---
+
+پیام دریافتی:
+\"\"\"{raw}\"\"\"
+
+فقط JSON بده: {{"relevant": true/false, "post": "متن نهایی پست بدون امضای انتهایی"}}"""
+    res = ai(prompt, js=True)
+    if not res.get("relevant"):
+        return None
+    return res["post"].strip() + "\n\n" + FOOTER
+
+def poll():
+    st = load()
+    data = bale("getUpdates", offset=st["offset"], timeout=0)
+    for u in data.get("result", []):
+        st["offset"] = u["update_id"] + 1
+        try:
+            if "callback_query" in u:
+                cq = u["callback_query"]
+                if cq["from"]["id"] != OWNER:
+                    continue
+                draft = cq["message"].get("text", "")
+                bale("answerCallbackQuery", callback_query_id=cq["id"])
+                if cq["data"] == "ok" and draft:
+                    tell_owner("✅ منتشر شد." if publish(draft) else "❌ انتشار ناموفق بود.")
+                else:
+                    tell_owner("🗑 رد شد.")
+            elif "message" in u:
+                m = u["message"]
+                text = m.get("text") or m.get("caption")
+                if m["from"]["id"] in ALLOWED and text and not text.startswith("/"):
+                    post = process_incoming(text)
+                    if post:
+                        deliver(post)
+                    else:
+                        tell_owner("ℹ️ این پیام مرتبط با نیکوکاری تشخیص داده نشد و منتشر نشد.")
+        except Exception as ex:
+            print("error:", ex)
+            tell_owner(f"⚠️ خطا در پردازش یک پیام: {ex}")
+    save(st)
+
+# ---------- حدیث روزانه ----------
+def hadith():
+    st = load()
+    items = json.loads(Path("hadiths.json").read_text("utf-8"))
+    fresh = [h for h in items if h["id"] not in st["used"]]
+    if fresh:   # از فهرست تأییدشده‌ی خودتان: متن دقیقاً همان است که نوشته‌اید
+        h = fresh[0]
+        text = f"📖 حدیث امروز\n\n«{h['text']}»\n\n📚 منبع: {h['source']}\n\n{FOOTER}"
+        st["used"].append(h["id"]); save(st)
+        deliver(text)
+    else:       # پیشنهاد هوش مصنوعی: همیشه با تأیید دستی
+        prompt = """یک حدیث معتبر و مشهور از معصومین علیهم‌السلام درباره نیکوکاری، انفاق، کمک به دیگران یا شاد کردن دل مؤمن پیشنهاد بده.
+فقط حدیثی بیاور که مطمئنی صحیح و مشهور است. متن عربی (اختیاری)، ترجمه فارسی، و منبع دقیق (کتاب، جلد، صفحه/باب) بنویس. اگر مطمئن نیستی، نیاور.
+فقط JSON: {"text":"ترجمه فارسی","source":"منبع دقیق","narrator":"معصوم گوینده"}"""
+        h = ai(prompt, js=True)
+        text = f"📖 حدیث امروز\n\n«{h['text']}»\n\n🗣 {h.get('narrator','')}\n📚 منبع: {h['source']}\n\n{FOOTER}"
+        deliver(text, force_review=True,
+                note="⚠️ فهرست حدیث‌های تأییدشده خالی است. این حدیث را هوش مصنوعی پیشنهاد داده؛ حتماً منبعش را بررسی کنید.")
+
+# ---------- خبر روزانه ----------
+def news():
+    st = load()
+    items = []
+    for url in NEWS_FEEDS:
+        try:
+            root = ET.fromstring(requests.get(url, timeout=30).content)
+            for it in root.iter("item"):
+                link = (it.findtext("link") or "").strip()
+                if link and link not in st["seen"]:
+                    items.append({"title": it.findtext("title"), "desc": re.sub("<[^>]+>", "", it.findtext("description") or "")[:400], "link": link})
+        except Exception as ex:
+            print("feed error", url, ex)
+    if not items:
+        return
+    items = items[:15]
+    prompt = f"""از فهرست خبرهای زیر، مرتبط‌ترین را برای کانالی با موضوع «{NEWS_TOPIC}» انتخاب کن و آن را در ۳ تا ۵ خط فارسی روان خلاصه کن، بدون افزودن اطلاعاتی که در خبر نیست.
+{json.dumps(items, ensure_ascii=False)}
+فقط JSON: {{"index": عدد, "summary": "متن"}} ؛ اگر هیچ‌کدام مرتبط نیست {{"index": -1}}"""
+    res = ai(prompt, js=True)
+    if res.get("index", -1) < 0:
+        return
+    it = items[res["index"]]
+    st["seen"] = (st["seen"] + [it["link"]])[-300:]; save(st)
+    deliver(f"📰 خبر روز\n\n{res['summary']}\n\n🔗 منبع: {it['link']}\n\n{FOOTER}")
+
+if __name__ == "__main__":
+    {"poll": poll, "hadith": hadith, "news": news}[sys.argv[1]]()

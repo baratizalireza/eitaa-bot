@@ -16,6 +16,7 @@ ALLOWED = {int(x) for x in E.get("ALLOWED_IDS", "").split(",") if x.strip()} | {
 EITAA_TOKEN, EITAA_CHAT = E["EITAA_TOKEN"], E["EITAA_CHAT_ID"]
 GROQ, MODEL = E["GROQ_API_KEY"], E.get("GROQ_MODEL", "openai/gpt-oss-120b")
 HADITH_MODEL = E.get("HADITH_MODEL", MODEL)   # برای حدیث می‌توانید مدل دیگری بگذارید
+WINDOW = int(E.get("BUNDLE_WINDOW", "60"))   # ثانیه: پیام‌های پشت‌سرهم یک فرستنده در این فاصله یک پست حساب می‌شوند
 IMAGE_AUTO = E.get("IMAGE_AUTO_PUBLISH", "false").lower() == "true"   # عکس‌ها پیش‌فرض با تأیید دستی
 AUTO = E.get("AUTO_PUBLISH", "true").lower() == "true"   # false = همیشه با تأیید شما
 NEWS_FEEDS = [x for x in E.get("NEWS_FEEDS", "").split(",") if x.strip()]
@@ -77,33 +78,49 @@ def publish(text, reply_to=None):
     print("eitaa:", raw)
     return ok, raw
 
-def publish_photo(text, img, st=None):
-    """عکس + متن به‌صورت کپشن (روش برنامه‌ی قبلی شما). اگر ایتایار کپشن را نپذیرفت،
-    اول عکس و بعد متن به‌صورت Reply روی عکس ارسال می‌شود."""
-    content, name, mime = img
+def publish_photo(text, imgs, st=None):
+    """یک یا چند عکس + متن. عکس اول با متن به‌صورت کپشن (روش برنامه‌ی قبلی)، بقیه‌ی عکس‌ها بعد از آن.
+    اگر ایتایار کپشن را نپذیرفت: عکس اول بدون کپشن و متن به‌صورت Reply روی آن."""
+    if isinstance(imgs, tuple):
+        imgs = [imgs]
     title = text[:40]
-    def send(cap):
+    def send(img, cap):
+        content, name, mime = img
         data = {"chat_id": EITAA_CHAT, "title": title}
         if cap:
             data["caption"] = cap
         return _eitaa("sendFile", data, {"file": (name, content, mime)})
+    used, mid, notes, first_raw = False, None, [], ""
     long_ok = True if st is None else st.get("eitaa_long", True)
     if len(text) <= 1024 or long_ok:
-        ok, raw, _ = send(text)
+        ok, raw, mid = send(imgs[0], text)
         print("eitaa file:", raw)
         if ok:
+            used, first_raw = True, raw
             if len(text) > 1024 and st is not None:
                 st["eitaa_long"] = True
-            return True, raw
-        if "caption" not in raw.lower():
+        else:
+            if "caption" not in raw.lower():
+                return False, raw
+            if len(text) > 1024 and st is not None:
+                st["eitaa_long"] = False
+    if not used:
+        ok, raw, mid = send(imgs[0], None)
+        if not ok:
             return False, raw
-        if len(text) > 1024 and st is not None:
-            st["eitaa_long"] = False
-    ok, raw, mid = send(None)
-    if not ok:
-        return False, raw
-    ok2, raw2 = publish(text, reply_to=mid)
-    return ok2, "عکس و متن جدا ارسال شد (متن به‌صورت پاسخ به عکس).\n" + raw2
+        first_raw = raw
+    for i, img in enumerate(imgs[1:], 2):
+        time.sleep(1.5)
+        ok, raw, _ = send(img, None)
+        if not ok:
+            notes.append(f"⚠️ ارسال عکس {i} ناموفق بود: {raw}")
+    if not used:
+        time.sleep(1.5)
+        ok2, raw2 = publish(text, reply_to=mid)
+        if not ok2:
+            return False, raw2
+        notes.insert(0, "عکس و متن جدا ارسال شد (متن به‌صورت پاسخ به عکس).")
+    return True, "\n".join(notes + [first_raw])
 
 def bale_download(file_id):
     r = bale("getFile", file_id=file_id)
@@ -124,27 +141,27 @@ def ai(prompt, js=False, model=None):
         return json.loads(m.group(0))
     return t
 
-def deliver(text, force_review=False, note=None, file_id=None, st=None):
-    """خودکار منتشر کن، یا برای تأیید به مالک بفرست. اگر file_id باشد، عکس هم همراه است."""
+def deliver(text, force_review=False, note=None, file_ids=None, st=None):
+    """خودکار منتشر کن، یا برای تأیید به مالک بفرست. اگر file_ids باشد، عکس‌ها هم همراه‌اند."""
     if note:
         tell_owner(note)
-    if file_id and not IMAGE_AUTO:
+    if file_ids and not IMAGE_AUTO:
         force_review = True          # عکس‌ها (حریم خصوصی) پیش‌فرض با تأیید شما منتشر می‌شوند
     if AUTO and not force_review:
-        if file_id:
-            ok, raw = publish_photo(text, bale_download(file_id), st)
+        if file_ids:
+            ok, raw = publish_photo(text, [bale_download(f) for f in file_ids], st)
         else:
             ok, raw = publish(text)
         tell_owner(("✅ ایتایار تأیید کرد." if ok else "❌ انتشار در ایتا ناموفق بود.") + f"\nپاسخ ایتایار:\n{raw}")
     else:
-        if file_id:
-            bale("sendPhoto", chat_id=OWNER, photo=file_id)
+        for f in (file_ids or []):
+            bale("sendPhoto", chat_id=OWNER, photo=f)
         res = tell_owner(text, [{"text": "✅ انتشار", "callback_data": "ok"},
                                 {"text": "❌ رد", "callback_data": "no"}])
-        if file_id and st is not None:
+        if file_ids and st is not None:
             mid = res.get("result", {}).get("message_id")
             if mid:
-                st.setdefault("pending", {})[str(mid)] = file_id
+                st.setdefault("pending", {})[str(mid)] = list(file_ids)
 
 # ---------- تحلیل پیام‌های دریافتی ----------
 def process_incoming(raw):
@@ -176,28 +193,51 @@ def process_incoming(raw):
         return None
     return res["post"].strip() + "\n\n" + FOOTER
 
+def handle_bundle(b, st):
+    """چند پیام پشت‌سرهم یک فرستنده (متن‌ها و عکس‌ها، به هر ترتیب) = یک پست."""
+    text = "\n".join(x["text"] for x in b if x["text"])
+    fids = [x["fid"] for x in b if x["fid"]][:10]
+    if not text:
+        tell_owner("ℹ️ عکس بدون توضیح دریافت شد و منتشر نشد. لطفاً عکس را همراه متن (پیش از آن یا بعد از آن، با فاصله‌ی کمتر از چند دقیقه) بفرستید.")
+        return
+    post = process_incoming(text)
+    if post:
+        deliver(post, file_ids=fids or None, st=st)
+    else:
+        tell_owner("ℹ️ این پیام مرتبط با نیکوکاری تشخیص داده نشد و منتشر نشد.")
+
 def poll():
     st = load()
     st.setdefault("pending", {})
-    data = bale("getUpdates", offset=st["offset"], timeout=0)
-    for u in data.get("result", []):
-        st["offset"] = u["update_id"] + 1
+    st.setdefault("done", [])
+    updates = bale("getUpdates", offset=st["offset"], timeout=0).get("result", [])
+    done = set(st["done"])
+    now = time.time()
+    msgs = {}
+    for u in updates:
+        uid = u["update_id"]
+        if uid in done:
+            continue
         try:
             if "callback_query" in u:
+                done.add(uid)
                 cq = u["callback_query"]
                 if cq["from"]["id"] != OWNER:
                     continue
                 draft = cq["message"].get("text", "")
                 fid = st["pending"].pop(str(cq["message"].get("message_id")), None)
+                if isinstance(fid, str):
+                    fid = [fid]
                 bale("answerCallbackQuery", callback_query_id=cq["id"])
                 if cq["data"] == "ok" and draft:
-                    ok, raw = publish_photo(draft, bale_download(fid), st) if fid else publish(draft)
+                    ok, raw = publish_photo(draft, [bale_download(f) for f in fid], st) if fid else publish(draft)
                     tell_owner(("✅ ایتایار تأیید کرد." if ok else "❌ انتشار در ایتا ناموفق بود.") + f"\nپاسخ ایتایار:\n{raw}")
                 else:
                     tell_owner("🗑 رد شد.")
             elif "message" in u:
                 m = u["message"]
                 if m["from"]["id"] not in ALLOWED:
+                    done.add(uid)
                     continue
                 text = m.get("text") or m.get("caption")
                 fid = None
@@ -205,18 +245,46 @@ def poll():
                     fid = m["photo"][-1]["file_id"]
                 elif (m.get("document") or {}).get("mime_type", "").startswith("image/"):
                     fid = m["document"]["file_id"]
-                if not text or text.startswith("/"):
-                    if fid:
-                        tell_owner("ℹ️ عکس بدون توضیح دریافت شد و منتشر نشد. لطفاً عکس را همراه توضیح (کپشن) بفرستید.")
+                if text and text.startswith("/"):
+                    text = None
+                if not text and not fid:
+                    done.add(uid)
                     continue
-                post = process_incoming(text)
-                if post:
-                    deliver(post, file_id=fid, st=st)
-                else:
-                    tell_owner("ℹ️ این پیام مرتبط با نیکوکاری تشخیص داده نشد و منتشر نشد.")
+                msgs.setdefault(m["from"]["id"], []).append(
+                    {"uid": uid, "date": m.get("date") or (now - WINDOW - 1), "text": text, "fid": fid})
+            else:
+                done.add(uid)
         except Exception as ex:
             print("error:", ex)
+            done.add(uid)
             tell_owner(f"⚠️ خطا در پردازش یک پیام: {ex}")
+    # گروه‌بندی: پیام‌های هر فرستنده که فاصله‌شان ≤ WINDOW است یک پست‌اند
+    for sender, lst in msgs.items():
+        lst.sort(key=lambda x: (x["date"], x["uid"]))
+        bundles = []
+        for x in lst:
+            if bundles and x["date"] - bundles[-1][-1]["date"] <= WINDOW:
+                bundles[-1].append(x)
+            else:
+                bundles.append([x])
+        for b in bundles:
+            if now - b[-1]["date"] < WINDOW:
+                continue            # هنوز ممکن است پیام بعدی (عکس یا متن) برسد؛ در اجرای بعدی بررسی می‌شود
+            try:
+                handle_bundle(b, st)
+            except Exception as ex:
+                print("error:", ex)
+                tell_owner(f"⚠️ خطا در پردازش پیام: {ex}")
+            done.update(x["uid"] for x in b)
+    # جلو بردن offset فقط تا اولین پیام پردازش‌نشده
+    off = st["offset"]
+    for uid in sorted(u["update_id"] for u in updates):
+        if uid in done:
+            off = uid + 1
+        else:
+            break
+    st["offset"] = off
+    st["done"] = sorted(i for i in done if i >= off)
     save(st)
 
 # ---------- حدیث روزانه ----------

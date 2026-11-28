@@ -156,9 +156,12 @@ def hadith():
     fresh = [h for h in items if h["id"] not in st["used"]]
     if fresh:   # از فهرست تأییدشده‌ی خودتان: متن دقیقاً همان است که نوشته‌اید
         h = fresh[0]
-        text = f"📖 حدیث امروز\n\n«{h['text']}»\n\n📚 منبع: {h['source']}\n\n{FOOTER}"
+        who = f"🗣 {h['narrator']}\n" if h.get("narrator") else ""
+        text = f"📖 {h.get('title', 'حدیث امروز')}\n\n{who}«{h['text']}»\n\n📚 منبع: {h['source']}\n\n{FOOTER}"
         st["used"].append(h["id"]); save(st)
         deliver(text)
+        if len(fresh) <= 5:
+            tell_owner(f"ℹ️ فقط {len(fresh) - 1} حدیث دیگر در فهرست باقی مانده است. لطفاً حدیث جدید اضافه کنید.")
     elif E.get("HADITH_AI_FALLBACK", "false").lower() != "true":
         tell_owner("ℹ️ فهرست حدیث‌های تأییدشده (hadiths.json) خالی یا تمام شده است. برای جلوگیری از انتشار حدیث نادرست، چیزی منتشر نشد. لطفاً حدیث جدید به فهرست اضافه کنید.")
     else:       # پیشنهاد هوش مصنوعی: همیشه با تأیید دستی

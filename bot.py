@@ -78,9 +78,47 @@ def publish(text, reply_to=None):
     print("eitaa:", raw)
     return ok, raw
 
+LAYOUT = {2: [2], 3: [1, 2], 4: [2, 2], 5: [2, 3], 6: [3, 3], 7: [3, 4], 8: [4, 4], 9: [3, 3, 3], 10: [3, 3, 4]}
+
+def _pillow():
+    try:
+        from PIL import Image, ImageOps
+    except ImportError:          # اگر روی سرور نصب نبود، خودش نصب می‌کند
+        import subprocess
+        subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "pillow"])
+        from PIL import Image, ImageOps
+    return Image, ImageOps
+
+def make_collage(imgs):
+    """چند عکس (bytes, name, mime) را در یک عکس کولاژ شده‌ی تمیز ترکیب می‌کند."""
+    import io
+    Image, ImageOps = _pillow()
+    pics = [ImageOps.exif_transpose(Image.open(io.BytesIO(c))).convert("RGB") for c, _, _ in imgs]
+    W, G, MAXH = 1600, 12, 1100
+    rows, i = [], 0
+    for k in LAYOUT[len(pics)]:
+        rows.append(pics[i:i + k]); i += k
+    built = []
+    for r in rows:
+        ar = sum(p.width / p.height for p in r)
+        h = min((W - G * (len(r) - 1)) / ar, MAXH)
+        row = [p.resize((max(1, round(p.width / p.height * h)), max(1, round(h)))) for p in r]
+        built.append((row, sum(p.width for p in row) + G * (len(row) - 1), max(1, round(h))))
+    H = sum(h for _, _, h in built) + G * (len(built) - 1)
+    canvas = Image.new("RGB", (W, H), "white")
+    y = 0
+    for row, rw, h in built:
+        x = (W - rw) // 2
+        for p in row:
+            canvas.paste(p, (x, y)); x += p.width + G
+        y += h + G
+    out = io.BytesIO()
+    canvas.save(out, "JPEG", quality=88)
+    return out.getvalue(), "collage.jpg", "image/jpeg"
+
 def publish_photo(text, imgs, st=None):
-    """یک یا چند عکس + متن. عکس اول با متن به‌صورت کپشن (روش برنامه‌ی قبلی)، بقیه‌ی عکس‌ها بعد از آن.
-    اگر ایتایار کپشن را نپذیرفت: عکس اول بدون کپشن و متن به‌صورت Reply روی آن."""
+    """عکس(ها) + متن. چند عکس → یک کولاژ، قبل از متن؛ متن به‌صورت کپشن به آن چسبیده است.
+    اگر ایتایار کپشن را نپذیرفت: اول عکس و سپس متن به‌صورت Reply روی عکس. هیچ عکسی بعد از متن نمی‌آید."""
     if isinstance(imgs, tuple):
         imgs = [imgs]
     title = text[:40]
@@ -90,37 +128,37 @@ def publish_photo(text, imgs, st=None):
         if cap:
             data["caption"] = cap
         return _eitaa("sendFile", data, {"file": (name, content, mime)})
-    used, mid, notes, first_raw = False, None, [], ""
+    if len(imgs) > 1:
+        try:
+            imgs = [make_collage(imgs)]
+        except Exception as ex:      # اگر کولاژ ساخته نشد: همه‌ی عکس‌ها اول، متن آخر
+            print("collage failed:", ex)
+            for img in imgs:
+                ok, raw, _ = send(img, None)
+                if not ok:
+                    return False, raw
+                time.sleep(1.5)
+            ok, raw = publish(text)
+            return ok, "کولاژ ساخته نشد؛ عکس‌ها و بعد متن ارسال شد.\n" + raw
+    used = False
     long_ok = True if st is None else st.get("eitaa_long", True)
     if len(text) <= 1024 or long_ok:
         ok, raw, mid = send(imgs[0], text)
         print("eitaa file:", raw)
         if ok:
-            used, first_raw = True, raw
             if len(text) > 1024 and st is not None:
                 st["eitaa_long"] = True
-        else:
-            if "caption" not in raw.lower():
-                return False, raw
-            if len(text) > 1024 and st is not None:
-                st["eitaa_long"] = False
-    if not used:
-        ok, raw, mid = send(imgs[0], None)
-        if not ok:
+            return True, raw
+        if "caption" not in raw.lower():
             return False, raw
-        first_raw = raw
-    for i, img in enumerate(imgs[1:], 2):
-        time.sleep(1.5)
-        ok, raw, _ = send(img, None)
-        if not ok:
-            notes.append(f"⚠️ ارسال عکس {i} ناموفق بود: {raw}")
-    if not used:
-        time.sleep(1.5)
-        ok2, raw2 = publish(text, reply_to=mid)
-        if not ok2:
-            return False, raw2
-        notes.insert(0, "عکس و متن جدا ارسال شد (متن به‌صورت پاسخ به عکس).")
-    return True, "\n".join(notes + [first_raw])
+        if len(text) > 1024 and st is not None:
+            st["eitaa_long"] = False
+    ok, raw, mid = send(imgs[0], None)
+    if not ok:
+        return False, raw
+    time.sleep(1.5)
+    ok2, raw2 = publish(text, reply_to=mid)
+    return ok2, "عکس و متن جدا ارسال شد (متن به‌صورت پاسخ به عکس).\n" + raw2
 
 def bale_download(file_id):
     r = bale("getFile", file_id=file_id)
@@ -154,8 +192,18 @@ def deliver(text, force_review=False, note=None, file_ids=None, st=None):
             ok, raw = publish(text)
         tell_owner(("✅ ایتایار تأیید کرد." if ok else "❌ انتشار در ایتا ناموفق بود.") + f"\nپاسخ ایتایار:\n{raw}")
     else:
-        for f in (file_ids or []):
-            bale("sendPhoto", chat_id=OWNER, photo=f)
+        if file_ids and len(file_ids) > 1:
+            try:      # پیش‌نمایش همان کولاژی که منتشر می‌شود
+                c, n, mt = make_collage([bale_download(f) for f in file_ids])
+                requests.post(f"https://tapi.bale.ai/bot{BALE}/sendPhoto", data={"chat_id": OWNER},
+                              files={"photo": (n, c, mt)}, timeout=90).raise_for_status()
+            except Exception as ex:
+                print("preview failed:", ex)
+                for f in file_ids:
+                    bale("sendPhoto", chat_id=OWNER, photo=f)
+        else:
+            for f in (file_ids or []):
+                bale("sendPhoto", chat_id=OWNER, photo=f)
         res = tell_owner(text, [{"text": "✅ انتشار", "callback_data": "ok"},
                                 {"text": "❌ رد", "callback_data": "no"}])
         if file_ids and st is not None:

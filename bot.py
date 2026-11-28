@@ -159,7 +159,7 @@ def hadith():
         text = f"📖 حدیث امروز\n\n«{h['text']}»\n\n📚 منبع: {h['source']}\n\n{FOOTER}"
         st["used"].append(h["id"]); save(st)
         deliver(text)
-    elif E.get("HADITH_AI_FALLBACK", "true").lower() != "true":
+    elif E.get("HADITH_AI_FALLBACK", "false").lower() != "true":
         tell_owner("ℹ️ فهرست حدیث‌های تأییدشده (hadiths.json) خالی یا تمام شده است. برای جلوگیری از انتشار حدیث نادرست، چیزی منتشر نشد. لطفاً حدیث جدید به فهرست اضافه کنید.")
     else:       # پیشنهاد هوش مصنوعی: همیشه با تأیید دستی
         prompt = """یک حدیث معتبر و مشهور از معصومین علیهم‌السلام درباره نیکوکاری، انفاق، کمک به دیگران یا شاد کردن دل مؤمن سرچ کن و پیشنهاد بده.

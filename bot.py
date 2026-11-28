@@ -4,7 +4,7 @@ python bot.py poll   -> بررسی پیام‌های رسیده در بله، ت
 python bot.py hadith -> حدیث روزانه
 python bot.py news   -> خبر روزانه (از RSS)
 """
-import os, sys, json, time, re
+import os, sys, json, time, re, mimetypes
 import xml.etree.ElementTree as ET
 from pathlib import Path
 import requests
@@ -16,6 +16,7 @@ ALLOWED = {int(x) for x in E.get("ALLOWED_IDS", "").split(",") if x.strip()} | {
 EITAA_TOKEN, EITAA_CHAT = E["EITAA_TOKEN"], E["EITAA_CHAT_ID"]
 GROQ, MODEL = E["GROQ_API_KEY"], E.get("GROQ_MODEL", "openai/gpt-oss-120b")
 HADITH_MODEL = E.get("HADITH_MODEL", MODEL)   # برای حدیث می‌توانید مدل دیگری بگذارید
+IMAGE_AUTO = E.get("IMAGE_AUTO_PUBLISH", "false").lower() == "true"   # عکس‌ها پیش‌فرض با تأیید دستی
 AUTO = E.get("AUTO_PUBLISH", "true").lower() == "true"   # false = همیشه با تأیید شما
 NEWS_FEEDS = [x for x in E.get("NEWS_FEEDS", "").split(",") if x.strip()]
 NEWS_TOPIC = E.get("NEWS_TOPIC", "نیکوکاری و خیریه")
@@ -33,7 +34,7 @@ STYLE_SAMPLE = """✍️ به لطف خداوند و با همت خیر گرام
 
 # ---------- ابزارها ----------
 def load():
-    return json.loads(STATE.read_text("utf-8")) if STATE.exists() else {"offset": 0, "used": [], "seen": []}
+    return json.loads(STATE.read_text("utf-8")) if STATE.exists() else {"offset": 0, "used": [], "seen": [], "pending": {}}
 
 def save(st):
     STATE.write_text(json.dumps(st, ensure_ascii=False, indent=1), "utf-8")
@@ -48,22 +49,68 @@ def tell_owner(text, buttons=None):
         p["reply_markup"] = {"inline_keyboard": [buttons]}
     return bale("sendMessage", **p)
 
-def publish(text):
-    """ارسال به ایتا. خروجی: (موفق؟, پاسخ خام ایتایار)"""
+def _eitaa(method, data, files=None):
+    """فراخوانی ایتایار. خروجی: (موفق؟, پاسخ خام, شناسه پیام)"""
     try:
-        r = requests.post(f"https://eitaayar.ir/api/{EITAA_TOKEN}/sendMessage",
-                          data={"chat_id": EITAA_CHAT, "text": text, "title": text[:40]}, timeout=40)
+        r = requests.post(f"https://eitaayar.ir/api/{EITAA_TOKEN}/{method}", data=data, files=files, timeout=120)
         raw = f"HTTP {r.status_code}: {r.text[:300]}"
         try:
             j = r.json()
-            flag = j.get("ok", j.get("status", j.get("success")))
-            ok = r.ok and flag in (True, "ok", "OK", "success", 1, "true")
         except Exception:
-            ok = False
+            return False, raw, None
+        flag = j.get("ok", j.get("status", j.get("success")))
+        ok = r.ok and flag in (True, "ok", "OK", "success", 1, "true")
+        res = j.get("result")
+        return ok, raw, (res.get("message_id") if isinstance(res, dict) else None)
     except Exception as ex:
-        ok, raw = False, f"خطای اتصال: {ex}"
+        return False, f"خطای اتصال: {ex}", None
+
+def publish(text, reply_to=None):
+    """ارسال متن به ایتا. خروجی: (موفق؟, پاسخ خام ایتایار)"""
+    data = {"chat_id": EITAA_CHAT, "text": text, "title": text[:40]}
+    if reply_to:
+        data["reply_to_message_id"] = reply_to
+    ok, raw, _ = _eitaa("sendMessage", data)
+    if not ok and reply_to:      # اگر Reply پذیرفته نشد، بدون Reply
+        data.pop("reply_to_message_id")
+        ok, raw, _ = _eitaa("sendMessage", data)
     print("eitaa:", raw)
     return ok, raw
+
+def publish_photo(text, img, st=None):
+    """عکس + متن به‌صورت کپشن (روش برنامه‌ی قبلی شما). اگر ایتایار کپشن را نپذیرفت،
+    اول عکس و بعد متن به‌صورت Reply روی عکس ارسال می‌شود."""
+    content, name, mime = img
+    title = text[:40]
+    def send(cap):
+        data = {"chat_id": EITAA_CHAT, "title": title}
+        if cap:
+            data["caption"] = cap
+        return _eitaa("sendFile", data, {"file": (name, content, mime)})
+    long_ok = True if st is None else st.get("eitaa_long", True)
+    if len(text) <= 1024 or long_ok:
+        ok, raw, _ = send(text)
+        print("eitaa file:", raw)
+        if ok:
+            if len(text) > 1024 and st is not None:
+                st["eitaa_long"] = True
+            return True, raw
+        if "caption" not in raw.lower():
+            return False, raw
+        if len(text) > 1024 and st is not None:
+            st["eitaa_long"] = False
+    ok, raw, mid = send(None)
+    if not ok:
+        return False, raw
+    ok2, raw2 = publish(text, reply_to=mid)
+    return ok2, "عکس و متن جدا ارسال شد (متن به‌صورت پاسخ به عکس).\n" + raw2
+
+def bale_download(file_id):
+    r = bale("getFile", file_id=file_id)
+    path = r["result"]["file_path"]
+    content = requests.get(f"https://tapi.bale.ai/file/bot{BALE}/{path}", timeout=90).content
+    name = os.path.basename(path) or "photo.jpg"
+    return content, name, (mimetypes.guess_type(name)[0] or "image/jpeg")
 
 def ai(prompt, js=False, model=None):
     body = {"model": model or MODEL, "messages": [{"role": "user", "content": prompt}], "temperature": 0.4}
@@ -77,16 +124,27 @@ def ai(prompt, js=False, model=None):
         return json.loads(m.group(0))
     return t
 
-def deliver(text, force_review=False, note=None):
-    """خودکار منتشر کن، یا برای تأیید به مالک بفرست."""
+def deliver(text, force_review=False, note=None, file_id=None, st=None):
+    """خودکار منتشر کن، یا برای تأیید به مالک بفرست. اگر file_id باشد، عکس هم همراه است."""
     if note:
         tell_owner(note)
+    if file_id and not IMAGE_AUTO:
+        force_review = True          # عکس‌ها (حریم خصوصی) پیش‌فرض با تأیید شما منتشر می‌شوند
     if AUTO and not force_review:
-        ok, raw = publish(text)
+        if file_id:
+            ok, raw = publish_photo(text, bale_download(file_id), st)
+        else:
+            ok, raw = publish(text)
         tell_owner(("✅ ایتایار تأیید کرد." if ok else "❌ انتشار در ایتا ناموفق بود.") + f"\nپاسخ ایتایار:\n{raw}")
     else:
-        tell_owner(text, [{"text": "✅ انتشار", "callback_data": "ok"},
-                          {"text": "❌ رد", "callback_data": "no"}])
+        if file_id:
+            bale("sendPhoto", chat_id=OWNER, photo=file_id)
+        res = tell_owner(text, [{"text": "✅ انتشار", "callback_data": "ok"},
+                                {"text": "❌ رد", "callback_data": "no"}])
+        if file_id and st is not None:
+            mid = res.get("result", {}).get("message_id")
+            if mid:
+                st.setdefault("pending", {})[str(mid)] = file_id
 
 # ---------- تحلیل پیام‌های دریافتی ----------
 def process_incoming(raw):
@@ -120,6 +178,7 @@ def process_incoming(raw):
 
 def poll():
     st = load()
+    st.setdefault("pending", {})
     data = bale("getUpdates", offset=st["offset"], timeout=0)
     for u in data.get("result", []):
         st["offset"] = u["update_id"] + 1
@@ -129,21 +188,32 @@ def poll():
                 if cq["from"]["id"] != OWNER:
                     continue
                 draft = cq["message"].get("text", "")
+                fid = st["pending"].pop(str(cq["message"].get("message_id")), None)
                 bale("answerCallbackQuery", callback_query_id=cq["id"])
                 if cq["data"] == "ok" and draft:
-                    ok, raw = publish(draft)
+                    ok, raw = publish_photo(draft, bale_download(fid), st) if fid else publish(draft)
                     tell_owner(("✅ ایتایار تأیید کرد." if ok else "❌ انتشار در ایتا ناموفق بود.") + f"\nپاسخ ایتایار:\n{raw}")
                 else:
                     tell_owner("🗑 رد شد.")
             elif "message" in u:
                 m = u["message"]
+                if m["from"]["id"] not in ALLOWED:
+                    continue
                 text = m.get("text") or m.get("caption")
-                if m["from"]["id"] in ALLOWED and text and not text.startswith("/"):
-                    post = process_incoming(text)
-                    if post:
-                        deliver(post)
-                    else:
-                        tell_owner("ℹ️ این پیام مرتبط با نیکوکاری تشخیص داده نشد و منتشر نشد.")
+                fid = None
+                if m.get("photo"):
+                    fid = m["photo"][-1]["file_id"]
+                elif (m.get("document") or {}).get("mime_type", "").startswith("image/"):
+                    fid = m["document"]["file_id"]
+                if not text or text.startswith("/"):
+                    if fid:
+                        tell_owner("ℹ️ عکس بدون توضیح دریافت شد و منتشر نشد. لطفاً عکس را همراه توضیح (کپشن) بفرستید.")
+                    continue
+                post = process_incoming(text)
+                if post:
+                    deliver(post, file_id=fid, st=st)
+                else:
+                    tell_owner("ℹ️ این پیام مرتبط با نیکوکاری تشخیص داده نشد و منتشر نشد.")
         except Exception as ex:
             print("error:", ex)
             tell_owner(f"⚠️ خطا در پردازش یک پیام: {ex}")

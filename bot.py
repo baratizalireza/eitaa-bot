@@ -4,7 +4,7 @@ python bot.py poll   -> بررسی پیام‌های رسیده در بله، ت
 python bot.py hadith -> حدیث روزانه
 python bot.py news   -> خبر روزانه (از RSS)
 """
-import os, sys, json, time, re, mimetypes, random
+import os, sys, json, time, re, mimetypes, random, base64, hashlib, subprocess
 import xml.etree.ElementTree as ET
 from pathlib import Path
 import requests
@@ -16,7 +16,7 @@ ALLOWED = {int(x) for x in E.get("ALLOWED_IDS", "").split(",") if x.strip()} | {
 EITAA_TOKEN, EITAA_CHAT = E["EITAA_TOKEN"], E["EITAA_CHAT_ID"]
 GROQ, MODEL = E["GROQ_API_KEY"], E.get("GROQ_MODEL", "openai/gpt-oss-120b")
 HADITH_MODEL = E.get("HADITH_MODEL", MODEL)   # برای حدیث می‌توانید مدل دیگری بگذارید
-WINDOW = int(E.get("BUNDLE_WINDOW", "45"))   # ثانیه: پیام‌های پشت‌سرهم یک فرستنده در این فاصله یک پست حساب می‌شوند
+WINDOW = int(E.get("BUNDLE_WINDOW", "60"))   # ثانیه: پیام‌های پشت‌سرهم یک فرستنده در این فاصله یک پست حساب می‌شوند
 IMAGE_AUTO = E.get("IMAGE_AUTO_PUBLISH", "false").lower() == "true"   # عکس‌ها پیش‌فرض با تأیید دستی
 AUTO = E.get("AUTO_PUBLISH", "true").lower() == "true"   # false = همیشه با تأیید شما
 NEWS_FEEDS = [x for x in E.get("NEWS_FEEDS", "").split(",") if x.strip()]
@@ -179,6 +179,68 @@ def ai(prompt, js=False, model=None, temperature=0.4):
         return json.loads(m.group(0))
     return t
 
+# ---------- ذخیره‌ی رمزنگاری‌شده‌ی متن پیش‌نویس در حالت ویرایش ----------
+# فایل state.json در مخزن عمومی است؛ پس متن پیش‌نویس (نام خیر، مبلغ) هرگز به‌صورت خام در آن نوشته نمی‌شود.
+def _fernet():
+    try:
+        from cryptography.fernet import Fernet
+    except ImportError:
+        subprocess.run([sys.executable, "-m", "pip", "install", "-q", "cryptography"], check=True)
+        from cryptography.fernet import Fernet
+    return Fernet(base64.urlsafe_b64encode(hashlib.sha256(("eitaa-bot|" + BALE).encode()).digest()))
+
+def enc(t):
+    return _fernet().encrypt(t.encode()).decode()
+
+def dec(t):
+    return _fernet().decrypt(t.encode()).decode()
+
+EDIT_TTL = 3600   # ثانیه: حالت ویرایش بعد از یک ساعت خودکار لغو می‌شود
+
+DRAFT_BUTTONS = [{"text": "✅ انتشار", "callback_data": "ok"},
+                 {"text": "✏️ ویرایش", "callback_data": "ed"},
+                 {"text": "❌ رد", "callback_data": "no"}]
+
+EDIT_PROMPT = ("✏️ متن جدید را همین حالا و در «یک پیام» بفرستید:\n"
+               "• متن کامل جدید: همان‌طور که بفرستید جایگزین پیش‌نویس می‌شود (می‌توانید پیش‌نویس را کپی و اصلاح کنید).\n"
+               "• یا با علامت # شروع کنید و دستور بدهید تا هوش مصنوعی ویرایش کند؛ مثلاً:\n"
+               "# لحن رسمی‌تر شود\n# جمله‌ی آخر حذف شود\n"
+               "برای لغو: /cancel")
+
+def edit_draft(st, old_mid, old_text, reply):
+    """ویرایش پیش‌نویس: متن جایگزین، یا دستور # برای ویرایش با هوش مصنوعی."""
+    reply = reply.strip()
+    if not reply:
+        return
+    if old_mid not in st["pending"]:
+        tell_owner("ℹ️ آن پیش‌نویس قبلاً پردازش شده است؛ از آخرین پیش‌نویس استفاده کنید.")
+        st.pop("editing", None)
+        return
+    if reply.startswith("#"):
+        if not old_text:
+            tell_owner("⚠️ متن پیش‌نویس خوانده نشد. لطفاً متن کامل جدید را بفرستید.")
+            return
+        instr = reply.lstrip("#").strip()
+        new = ai(f"""متن پست زیر برای کانال نیکوکاری است. آن را فقط طبق «دستور ویرایش» تغییر بده.
+قوانین: هیچ مبلغ، نام، تاریخ، آدرس یا شماره‌ای را عوض نکن مگر خود دستور بخواهد. عنوان ابتدای پست و امضای انتهایی (آیدی کانال و ایموجی‌ها) را حفظ کن. بخش اطلاعات پرداخت (شماره حساب، شماره کارت، کد دستوری، تلفن، آدرس، آیدی) را کاراکتر‌به‌کاراکتر و بدون هیچ تغییر نگه دار؛ بین ارقام فاصله یا نویسه‌ی اضافه نگذار. فارسی درست بنویس. فقط متن کامل پست ویرایش‌شده را برگردان، بدون توضیح.
+
+دستور ویرایش: {instr}
+
+متن پست:
+{old_text}""", temperature=0.5).strip()
+    else:
+        new = reply
+    for needle, label in ((CARD, "شماره کارت"), (USSD, "کد دستوری")):
+        if needle in old_text and needle not in new:
+            tell_owner(f"⚠️ توجه: {label} مرکز در متن جدید نیست یا تغییر کرده است. قبل از انتشار بررسی کنید.")
+    files = st["pending"].pop(old_mid, [])
+    st.pop("editing", None)
+    bale("editMessageReplyMarkup", chat_id=OWNER, message_id=int(old_mid), reply_markup={"inline_keyboard": []})
+    res = tell_owner(new, DRAFT_BUTTONS)
+    mid = res.get("result", {}).get("message_id")
+    if mid:
+        st["pending"][str(mid)] = files
+
 def deliver(text, force_review=False, note=None, file_ids=None, st=None):
     """خودکار منتشر کن، یا برای تأیید به مالک بفرست. اگر file_ids باشد، عکس‌ها هم همراه‌اند."""
     if note:
@@ -204,12 +266,11 @@ def deliver(text, force_review=False, note=None, file_ids=None, st=None):
         else:
             for f in (file_ids or []):
                 bale("sendPhoto", chat_id=OWNER, photo=f)
-        res = tell_owner(text, [{"text": "✅ انتشار", "callback_data": "ok"},
-                                {"text": "❌ رد", "callback_data": "no"}])
-        if file_ids and st is not None:
+        res = tell_owner(text, DRAFT_BUTTONS)
+        if st is not None:
             mid = res.get("result", {}).get("message_id")
             if mid:
-                st.setdefault("pending", {})[str(mid)] = list(file_ids)
+                st.setdefault("pending", {})[str(mid)] = list(file_ids or [])
 
 # ---------- تحلیل پیام‌های دریافتی ----------
 # سبک‌های متنوع برای پیام‌های «کمک مالی/کالایی خیر»؛ هر بار یکی تصادفی انتخاب می‌شود تا پست‌ها شبیه هم نشوند
@@ -237,7 +298,7 @@ APPEAL_SAMPLE = """🧥 فراخوان جمع‌آوری لباس
 
 PHRASE = "به لطف خداوند و با همت خیر گرامی"
 
-def process_incoming(raw):
+def process_incoming_legacy(raw):
     if random.random() < 0.3:
         opener = f"شروع با همان جمله‌ی «{PHRASE}،» و ادامه‌ی خبر"
     else:
@@ -316,6 +377,162 @@ def process_incoming(raw):
             res = res2
     return res["post"].strip() + "\n\n" + FOOTER
 
+# ---------- الگوهای آماده‌ی مرکز (templates.json) ----------
+CARD = "۶۰۳۷۹۹۷۹۵۰۱۲۹۸۲۶"     # شماره کارت مرکز؛ ارقام بدون فاصله و بدون هیچ نویسه‌ی دیگر
+USSD = "*۸۸۷۷*۴۵۵۹#"          # کد دستوری: ستاره، ۸۸۷۷، ستاره، ۴۵۵۹، مربع (#)
+_TPL = None
+
+def _tpl_data():
+    global _TPL
+    if _TPL is None:
+        p = Path("templates.json")
+        d = json.loads(p.read_text("utf-8")) if p.exists() else {}
+        _TPL = d if isinstance(d, dict) else {"templates": d, "default_extra": ""}
+    return _TPL
+
+def load_templates():
+    return _tpl_data().get("templates", [])
+
+def tpl_text(t):
+    """متن الگو برای مدل (بدون بخش اطلاعات پرداخت)."""
+    parts = [t["title"], t["body"], t["dua"]] + ([t["thanks"]] if t.get("thanks") else [])
+    return "\n\n".join(parts)
+
+_DIG = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
+def _nums(x):
+    return set(re.findall(r"\d+", x.translate(_DIG)))
+def _small_nums(x):
+    return {n for n in _nums(x) if len(n) <= 2}
+
+def _title_bad(p):
+    first = p.strip().split("\n")[0].strip()
+    return (not first) or len(first.split()) > 8 or not any(ord(c) >= 0x2600 for c in first)
+
+def _strip_payment_lines(p):
+    """اگر مدل خودش شماره بلند (کارت/حساب/تلفن) نوشته بود حذف شود؛ اطلاعات پرداخت را فقط برنامه به‌صورت ثابت اضافه می‌کند."""
+    return "\n".join(l for l in p.split("\n") if not re.search(r"\d{9,}", l.translate(_DIG)) and "*۸۸۷۷*" not in l)
+
+def process_incoming(raw):
+    """خروجی: None (نامرتبط) یا (متن پست، (هشدار یا None، منبع))."""
+    T = load_templates()
+    if not T:
+        post = process_incoming_legacy(raw)
+        return (post, None) if post else None
+    groups = {}
+    for t in T:
+        groups.setdefault((t["topic"], t["kind"]), []).append(t)
+    keys = list(groups)
+    catalog = "\n".join(f"{n}. {k[0]} — {'تشکر/گزارش خدمت' if k[1] == 'thanks' else 'درخواست کمک'}" for n, k in enumerate(keys, 1))
+    res = ai(f"""تو دستیار ادمین کانال «مرکز نیکوکاری و گروه جهادی امام رضا علیه‌السلام بیرجند» هستی. یک همکار پیام زیر را فرستاده است.
+موضوع‌های آماده‌ی مرکز (شماره. موضوع — نوع):
+{catalog}
+
+پیام دریافتی:
+\"\"\"{raw}\"\"\"
+
+فقط JSON بده: {{"relevant": true/false, "kind": "thanks یا appeal", "match": شماره‌ی موضوع یا null, "similar": [حداکثر ۳ شماره‌ی موضوع نزدیک‌تر]}}
+قواعد:
+- relevant: آیا پیام درباره‌ی نیکوکاری و کار مرکز است.
+- kind: "thanks" اگر کمک یا خدمتی انجام شده یا واریز شده است (گزارش و قدردانی)؛ "appeal" اگر فراخوان یا درخواست کمک است.
+- match: فقط وقتی موضوع و نوع پیام دقیقاً با یکی از موضوع‌های فهرست یکی است؛ در غیر این صورت null.
+- similar: موضوع‌هایی از همان نوع (kind) که به پیام نزدیک‌ترند.""", js=True, temperature=0.1)
+    if not res.get("relevant"):
+        return None
+    kind = "thanks" if res.get("kind") == "thanks" else "appeal"
+
+    def key_of(v):
+        try:
+            return keys[int(v) - 1]
+        except Exception:
+            return None
+    mk = key_of(res.get("match")) if res.get("match") is not None else None
+    match = random.choice(groups[mk]) if mk and mk[1] == kind else None   # چند نسخه برای یک موضوع: یکی تصادفی
+    base_nums = _nums(raw)
+
+    def write(extra=""):
+        if match:                                  # پیام مشابه الگو: متن الگو، با جایگزینی اطلاعات پیام
+            allowed = base_nums | _small_nums(tpl_text(match))
+            prompt = f"""الگوی زیر برای موضوع «{match['topic']}» نوشته شده است. آن را برای پیام جدید آماده کن.
+هدف: متن الگو تا حد ممکن «کاملاً دست‌نخورده» بماند؛ فقط اطلاعات پیام جدید در آن بنشیند.
+قوانین:
+۱. هر جمله‌ی الگو که با اطلاعات پیام تناقض ندارد، دقیقاً همان‌طور بنویس.
+۲. اطلاعات پیام (نام خیر، مبلغ، تاریخ، مکان، تعداد، جزئیات ویژه) را در بند اصلی بگنجان؛ جمله‌های الگو را فقط به اندازه‌ی لازم تغییر بده یا یک جمله‌ی کوتاه اضافه کن.
+۳. جمله‌هایی که با پیام تناقض دارند (مثلاً خیرِ گمنام وقتی نام در پیام هست، یا مبلغ/عددی که در پیام نیست) اصلاح یا حذف شوند.
+۴. اگر در الگو «.....» هست، از پیام پر کن؛ اگر پیام نداشت، جمله را بدون آن نام بازنویسی کن.
+۵. هیچ مبلغ، نام، تاریخ، مکان یا شماره‌ای را از خودت اضافه نکن؛ هر عدد الگو که در پیام جدید نیست حذف شود. مبلغ را به حروف فارسی بنویس.
+۶. ساختار را حفظ کن: عنوان کوتاه با ایموجی، بند اصلی، بند دعا{'، و جمله‌ی قدردانی پایانی' if match.get('thanks') else ' (بدون جمله‌ی قدردانی)'}. بند فاتحه فقط اگر در پیام درباره‌ی درگذشته آمده است.
+۷. شماره حساب، شماره کارت، کد دستوری، تلفن و آدرس را ننویس؛ برنامه خودش اضافه می‌کند.
+۸. فقط متن پست را بنویس، بدون توضیح و بدون امضای انتهایی. بین بندها یک خط خالی بگذار.
+
+--- الگو ---
+{tpl_text(match)}
+--- پایان الگو ---
+
+پیام جدید:
+\"\"\"{raw}\"\"\"{extra}"""
+            return ai(prompt, temperature=0.3), allowed
+        # پیام متفاوت از الگوها: نوشتن پست تازه با الگوگیری از نمونه‌های نزدیک
+        sims = []
+        for v in (res.get("similar") or []):
+            k = key_of(v)
+            if k and k[1] == kind and k not in sims:
+                sims.append(k)
+        sims = sims[:3]
+        pool = [k for k in keys if k[1] == kind and k not in sims]
+        sims += random.sample(pool, min(3 - len(sims), len(pool)))
+        ex = [random.choice(groups[k]) for k in sims]
+        examples = "\n\n=====\n\n".join(f"[نمونه — {t['topic']}]\n{tpl_text(t)}" for t in ex)
+        allowed = base_nums | _small_nums(examples)
+        prompt = f"""یک پست تازه برای کانال مرکز نیکوکاری بنویس. نمونه‌های زیر را خود مرکز نوشته است؛ سبک، ساختار، لحن و کیفیت ادبی پست تو باید دقیقاً مثل آن‌ها باشد.
+ساختار: عنوان کوتاه (۲ تا ۵ کلمه) با ایموجی مناسب؛ بند اصلی با طول و لحن مشابه نمونه‌ها؛ بند دعا که با ایموجی شروع و با 🤲 تمام می‌شود{'؛ و جمله‌ی قدردانی پایانی مثل نمونه‌ها' if kind == 'thanks' else ' (بدون جمله‌ی قدردانی، مثل نمونه‌ها)'}.
+قوانین:
+۱. جمله‌های نمونه‌ها را کپی نکن؛ فقط از ساختار و لحن الهام بگیر و محتوا را بر اساس پیام جدید بنویس.
+۲. هیچ مبلغ، نام، تاریخ، مکان، شماره یا ادعای واقعی را از خودت اضافه نکن؛ فقط اطلاعات پیام. مبلغ را به حروف فارسی بنویس.
+۳. در بند دعا «به حرمتِ ...» را با موضوع متناسب انتخاب کن (یکی از معصومین مرتبط با موضوع، یا تعبیری مثل «به حرمتِ دست‌های بخشنده»). حدیث یا آیه از خودت نیاور.
+۴. اگر در پیام از درگذشته‌ای نام برده شده، درخواست فاتحه را در بند اصلی بیاور.
+۵. شماره حساب، شماره کارت، کد دستوری، تلفن و آدرس را ننویس؛ برنامه خودش اضافه می‌کند.
+۶. فقط متن پست؛ بدون توضیح و بدون امضای انتهایی. بین بندها یک خط خالی بگذار.
+
+{examples}
+
+پیام جدید:
+\"\"\"{raw}\"\"\"{extra}"""
+        return ai(prompt, temperature=0.8), allowed
+
+    def clean_post(p):
+        return _strip_payment_lines(p.strip().strip("`").strip())
+
+    post, allowed = write()
+    post = clean_post(post)
+    problems = []
+    if _title_bad(post):
+        problems.append("خط اول پست باید عنوان کوتاه (حداکثر ۵ کلمه) همراه ایموجی باشد.")
+    if _nums(post) - allowed:
+        problems.append("عددهای " + "، ".join(sorted(_nums(post) - allowed)) + " در پیام نبود؛ آن‌ها را حذف کن.")
+    if problems:                                   # یک بار تلاش دوباره
+        post2, allowed2 = write("\n\nتذکر: در تلاش قبلی این ایراد بود: " + " ".join(problems) + " دوباره و درست بنویس.")
+        post2 = clean_post(post2)
+        if not _title_bad(post2) and not (_nums(post2) - allowed2):
+            post, allowed = post2, allowed2
+        elif not _title_bad(post2):
+            post, allowed = post2, allowed2
+    warns = []
+    if _nums(post) - allowed:
+        warns.append("⚠️ در این پست عددی هست که در پیام اصلی نبود: " + "، ".join(sorted(_nums(post) - allowed)) + "؛ قبل از انتشار بررسی کنید.")
+    if _title_bad(post):
+        warns.append("⚠️ عنوان پست شکل استاندارد ندارد؛ بررسی کنید.")
+    # اطلاعات پرداخت (شماره حساب/کارت/کد دستوری/تلفن/آدرس) فقط برای «درخواست»ها و کاملاً ثابت، توسط برنامه اضافه می‌شود
+    final = post
+    if kind == "appeal":
+        extra_block = match["extra"] if match else _tpl_data().get("default_extra", "")
+        if extra_block:
+            final += "\n\n" + extra_block
+        if "💳" in extra_block and not (CARD in final and USSD in final):
+            warns.append("⚠️ شماره کارت یا کد دستوری در پست کامل نیست؛ حتماً بررسی کنید.")
+    final += "\n\n" + FOOTER
+    src = f"الگوی «{match['topic']}»" if match else "پست تازه با الگوگیری از نمونه‌ها"
+    return final, ("\n".join(warns) or None, src)
+
 def handle_bundle(b, st):
     """چند پیام پشت‌سرهم یک فرستنده (متن‌ها و عکس‌ها، به هر ترتیب) = یک پست."""
     text = "\n".join(x["text"] for x in b if x["text"])
@@ -323,9 +540,12 @@ def handle_bundle(b, st):
     if not text:
         tell_owner("ℹ️ عکس بدون توضیح دریافت شد و منتشر نشد. لطفاً عکس را همراه متن (پیش از آن یا بعد از آن، با فاصله‌ی کمتر از چند دقیقه) بفرستید.")
         return
-    post = process_incoming(text)
-    if post:
-        deliver(post, file_ids=fids or None, st=st)
+    out = process_incoming(text)
+    if out:
+        post, extra = out if isinstance(out, tuple) else (out, None)
+        warn, src = (extra if isinstance(extra, tuple) else (extra, None))
+        note = "\n".join(x for x in [f"🧩 منبع پست: {src}" if src else "", warn or ""] if x) or None
+        deliver(post, force_review=bool(warn), note=note, file_ids=fids or None, st=st)
     else:
         tell_owner("ℹ️ این پیام مرتبط با نیکوکاری تشخیص داده نشد و منتشر نشد.")
 
@@ -348,10 +568,20 @@ def poll():
                 if cq["from"]["id"] != OWNER:
                     continue
                 draft = cq["message"].get("text", "")
-                fid = st["pending"].pop(str(cq["message"].get("message_id")), None)
+                mid = str(cq["message"].get("message_id"))
+                bale("answerCallbackQuery", callback_query_id=cq["id"])
+                if mid not in st["pending"]:
+                    tell_owner("ℹ️ این پیش‌نویس قبلاً پردازش یا ویرایش شده است (یا مربوط به نسخه‌ی قدیمی است). از آخرین پیش‌نویس استفاده کنید.")
+                    continue
+                if cq["data"] == "ed":     # ورود به حالت ویرایش: پیام بعدی مالک، ویرایش همین پیش‌نویس است
+                    st["editing"] = {"mid": mid, "ts": int(time.time()), "enc": enc(draft)}
+                    tell_owner(EDIT_PROMPT)
+                    continue
+                fid = st["pending"].pop(mid)
+                if (st.get("editing") or {}).get("mid") == mid:
+                    st.pop("editing", None)
                 if isinstance(fid, str):
                     fid = [fid]
-                bale("answerCallbackQuery", callback_query_id=cq["id"])
                 if cq["data"] == "ok" and draft:
                     ok, raw = publish_photo(draft, [bale_download(f) for f in fid], st) if fid else publish(draft)
                     tell_owner(("✅ ایتایار تأیید کرد." if ok else "❌ انتشار در ایتا ناموفق بود.") + f"\nپاسخ ایتایار:\n{raw}")
@@ -362,6 +592,32 @@ def poll():
                 if m["from"]["id"] not in ALLOWED:
                     done.add(uid)
                     continue
+                if m["from"]["id"] == OWNER:
+                    rt = m.get("reply_to_message") or {}
+                    ed = st.get("editing")
+                    if ed and now - ed.get("ts", 0) > EDIT_TTL:
+                        st.pop("editing", None)
+                        ed = None
+                    plain = m.get("text") and not m.get("photo") and not m.get("document")
+                    if str(rt.get("message_id")) in st["pending"]:         # روش Reply هم همچنان کار می‌کند
+                        done.add(uid)
+                        edit_draft(st, str(rt["message_id"]), rt.get("text") or rt.get("caption") or "", m.get("text") or m.get("caption") or "")
+                        continue
+                    if ed and plain:
+                        t = m["text"].strip()
+                        if t.lower() in ("/cancel", "لغو"):
+                            done.add(uid)
+                            st.pop("editing", None)
+                            tell_owner("↩️ ویرایش لغو شد؛ پیش‌نویس همان‌طور که بود باقی ماند.")
+                            continue
+                        if not t.startswith("/"):
+                            done.add(uid)
+                            try:
+                                old_text = dec(ed["enc"])
+                            except Exception:
+                                old_text = ""
+                            edit_draft(st, ed["mid"], old_text, t)
+                            continue
                 text = m.get("text") or m.get("caption")
                 fid = None
                 if m.get("photo"):

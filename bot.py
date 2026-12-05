@@ -208,7 +208,8 @@ EDIT_PROMPT = ("✏️ متن جدید را همین حالا و در «یک پ�
                "برای لغو: /cancel")
 
 def edit_draft(st, old_mid, old_text, reply):
-    """ویرایش پیش‌نویس: متن جایگزین، یا دستور # برای ویرایش با هوش مصنوعی."""
+    """ویرایش دستی (متن کامل جدید) = تأیید و انتشار مستقیم؛
+    ویرایش با دستور # (هوش مصنوعی) = نمایش نتیجه با دکمه‌ی انتشار، چون ممکن است مدل چیزی را خراب کند."""
     reply = reply.strip()
     if not reply:
         return
@@ -216,7 +217,8 @@ def edit_draft(st, old_mid, old_text, reply):
         tell_owner("ℹ️ آن پیش‌نویس قبلاً پردازش شده است؛ از آخرین پیش‌نویس استفاده کنید.")
         st.pop("editing", None)
         return
-    if reply.startswith("#"):
+    ai_mode = reply.startswith("#")
+    if ai_mode:
         if not old_text:
             tell_owner("⚠️ متن پیش‌نویس خوانده نشد. لطفاً متن کامل جدید را بفرستید.")
             return
@@ -230,12 +232,26 @@ def edit_draft(st, old_mid, old_text, reply):
 {old_text}""", temperature=0.5).strip()
     else:
         new = reply
+    warns = []
     for needle, label in ((CARD, "شماره کارت"), (USSD, "کد دستوری")):
         if needle in old_text and needle not in new:
-            tell_owner(f"⚠️ توجه: {label} مرکز در متن جدید نیست یا تغییر کرده است. قبل از انتشار بررسی کنید.")
+            warns.append(f"⚠️ توجه: {label} مرکز در متن جدید نیست یا تغییر کرده است. قبل از انتشار بررسی کنید.")
     files = st["pending"].pop(old_mid, [])
+    if isinstance(files, str):
+        files = [files]
     st.pop("editing", None)
     bale("editMessageReplyMarkup", chat_id=OWNER, message_id=int(old_mid), reply_markup={"inline_keyboard": []})
+    if not ai_mode and not warns:                  # ویرایش دستی: مستقیم در ایتا
+        try:
+            ok, raw = publish_photo(new, [bale_download(f) for f in files], st) if files else publish(new)
+        except Exception as ex:
+            ok, raw = False, f"خطا: {ex}"
+        if ok:
+            tell_owner(f"✅ متن ویرایش‌شده در ایتا منتشر شد.\nپاسخ ایتایار:\n{raw}")
+            return
+        tell_owner(f"❌ انتشار در ایتا ناموفق بود؛ پیش‌نویس دوباره نمایش داده می‌شود تا دوباره تلاش کنید.\nپاسخ ایتایار:\n{raw}")
+    for w in warns:
+        tell_owner(w)
     res = tell_owner(new, DRAFT_BUTTONS)
     mid = res.get("result", {}).get("message_id")
     if mid:
@@ -412,12 +428,70 @@ def _strip_payment_lines(p):
     """اگر مدل خودش شماره بلند (کارت/حساب/تلفن) نوشته بود حذف شود؛ اطلاعات پرداخت را فقط برنامه به‌صورت ثابت اضافه می‌کند."""
     return "\n".join(l for l in p.split("\n") if not re.search(r"\d{9,}", l.translate(_DIG)) and "*۸۸۷۷*" not in l)
 
+# ----- مناسبت‌ها: الگوی دارای کلمه‌ی مناسبتی فقط وقتی استفاده می‌شود که همان مناسبت در پیام باشد -----
+OCCASIONS = {
+    "رمضان": ["رمضان", "افطار", "سحری", "ماه مبارک"],
+    "قربانی": ["قربان", "اضحی", "ذبح"],
+    "یلدا": ["یلدا", "شب چله"],
+    "محرم": ["محرم", "عاشورا", "تاسوعا", "عزادار", "سوگوار", "روضه"],
+    "فاطمیه": ["فاطمیه", "شهادت حضرت زهرا", "شهادت حضرت فاطمه"],
+    "اربعین": ["اربعین", "زائر", "موکب", "پیاده‌روی", "پیاده روی"],
+    "شهادت": ["شهادت", "در سوگ"],
+    "نوروز": ["نوروز", "عید", "بهار", "سال نو", "هفت‌سین", "خانه‌تکانی"],
+    "غدیر": ["غدیر"],
+    "میلاد": ["میلاد", "ولادت", "نیمه شعبان", "جشن", "اعیاد"],
+    "زمستان": ["سرما", "زمستان", "یخبندان", "یخ‌بندان"],
+    "تابستان": ["تابستان"],
+}
+def _nz(x):
+    return x.replace("\u200c", "").replace("ي", "ی").replace("ك", "ک")
+_OCC_RE = {k: re.compile("|".join("(?<![\u0600-\u06FF])" + re.escape(_nz(w)) for w in ws)) for k, ws in OCCASIONS.items()}
+def occasions_in(text):
+    t = _nz(text)
+    return {k for k, rx in _OCC_RE.items() if rx.search(t)}
+
+# ----- فاتحه: جمله‌ی ثابت؛ فقط «برای چه کسی» را مدل از روی پیام تنظیم می‌کند -----
+FATEHA_TMPL = "🕊 از همراهان و مخاطبان گرامی کانال تقاضا داریم برای شادی روح {who}، فاتحه‌ای به همراه سه مرتبه سوره مبارکه حمد و یک صلوات قرائت فرمایند."
+
+def strip_fateha(p):
+    """هر جمله‌ی فاتحه که مدل خودش نوشته حذف می‌شود؛ جمله‌ی استاندارد را برنامه می‌افزاید."""
+    out = []
+    for para in p.split("\n\n"):
+        sents = re.split(r"(?<=[.؟!])\s+", para)
+        keep = [x for x in sents if "فاتحه" not in x and "سوره حمد" not in x and "سوره مبارکه حمد" not in x]
+        if keep:
+            out.append(" ".join(keep))
+    return "\n\n".join(out)
+
+def insert_fateha(p, who):
+    who = who.strip(" .،:؛")
+    paras = p.split("\n\n")
+    idx = next((i for i in range(len(paras) - 1, 0, -1) if "🤲" in paras[i]), None)
+    if idx is None:
+        idx = min(2, len(paras))
+    paras.insert(idx, FATEHA_TMPL.format(who=who))
+    return "\n\n".join(paras)
+
 def process_incoming(raw):
     """خروجی: None (نامرتبط) یا (متن پست، (هشدار یا None، منبع))."""
-    T = load_templates()
-    if not T:
+    T0 = load_templates()
+    if not T0:
         post = process_incoming_legacy(raw)
         return (post, None) if post else None
+    occ_msg = occasions_in(raw)
+    # فیلتر در برنامه: الگوهایی که مناسبتی‌اند و مناسبتشان در پیام نیست، اصلاً به مدل نشان داده نمی‌شوند
+    by_topic = {}
+    for t in T0:
+        by_topic.setdefault((t["topic"], t["kind"]), []).append(t)
+    T = []
+    for k, vs in by_topic.items():
+        if occasions_in(k[0]) - occ_msg:              # خودِ موضوع مناسبتی است (مثلاً «بستهٔ رمضان») و مناسبتش در پیام نیست
+            continue
+        ok = [v for v in vs if occasions_in(v["title"] + " " + v["body"]) <= occ_msg]
+        if not ok:                                    # همه‌ی نسخه‌ها اشاره‌ای مناسبتی دارند: کم‌مناسبت‌ترین نسخه می‌ماند (مدل ملزم به حذف آن اشاره است)
+            ok = [min(vs, key=lambda v: len(occasions_in(v["title"] + " " + v["body"]) - occ_msg))]
+        T += ok
+    T = T or list(T0)
     groups = {}
     for t in T:
         groups.setdefault((t["topic"], t["kind"]), []).append(t)
@@ -430,15 +504,19 @@ def process_incoming(raw):
 پیام دریافتی:
 \"\"\"{raw}\"\"\"
 
-فقط JSON بده: {{"relevant": true/false, "kind": "thanks یا appeal", "match": شماره‌ی موضوع یا null, "similar": [حداکثر ۳ شماره‌ی موضوع نزدیک‌تر]}}
+فقط JSON بده: {{"relevant": true/false, "kind": "thanks یا appeal", "match": شماره‌ی موضوع یا null, "similar": [حداکثر ۳ شماره‌ی موضوع نزدیک‌تر], "memorial": null یا رشته}}
 قواعد:
 - relevant: آیا پیام درباره‌ی نیکوکاری و کار مرکز است.
 - kind: "thanks" اگر کمک یا خدمتی انجام شده یا واریز شده است (گزارش و قدردانی)؛ "appeal" اگر فراخوان یا درخواست کمک است.
 - match: فقط وقتی موضوع و نوع پیام دقیقاً با یکی از موضوع‌های فهرست یکی است؛ در غیر این صورت null.
-- similar: موضوع‌هایی از همان نوع (kind) که به پیام نزدیک‌ترند.""", js=True, temperature=0.1)
+- similar: موضوع‌هایی از همان نوع (kind) که به پیام نزدیک‌ترند.
+- memorial: اگر پیام می‌گوید کمک به نیت شادی روح فرد درگذشته‌ای است یا فاتحه خواسته، یک عبارت کوتاه فارسی بنویس که جای خالی جمله‌ی «برای شادی روح ____، فاتحه‌ای ... قرائت فرمایند» را پر کند و فقط از اطلاعات پیام بسازد؛ در غیر این صورت null.
+  نمونه‌ها: «پدر مرحوم خیر گرامی»، «مادر مرحومه‌ی خیر گرامی»، «همسر مرحوم خیر گرامی»، «مرحوم آقای محمد احمدی، پدر خیر گرامی» (نام فقط اگر در پیام آمده)، «مرحوم حاج‌آقا ...». اگر نام خیر در پیام آمده می‌توانی به‌جای «خیر گرامی» بنویسی «آقای ...». نسبت و جنسیت (مرحوم/مرحومه) را دقیقاً از پیام بگیر.""", js=True, temperature=0.1)
     if not res.get("relevant"):
         return None
     kind = "thanks" if res.get("kind") == "thanks" else "appeal"
+    who = res.get("memorial")
+    who = who.strip() if isinstance(who, str) and who.strip().lower() not in ("", "null", "none") and len(who.strip()) <= 90 else None
 
     def key_of(v):
         try:
@@ -448,6 +526,10 @@ def process_incoming(raw):
     mk = key_of(res.get("match")) if res.get("match") is not None else None
     match = random.choice(groups[mk]) if mk and mk[1] == kind else None   # چند نسخه برای یک موضوع: یکی تصادفی
     base_nums = _nums(raw)
+    common_rules = """- اشاره به مناسبت یا زمان خاص (رمضان، قربانی، محرم، نوروز، یلدا، سرما و زمستان و مانند آن) که در پیام جدید نیامده است را ننویس؛ اگر در الگو هست حذف یا خنثی کن.
+- درباره‌ی فاتحه و درخواست قرائت آن هیچ جمله‌ای ننویس؛ برنامه خودش جمله‌ی استاندارد را می‌افزاید. (می‌توانی در بند دعا برای آمرزش درگذشته دعا کنی.)
+- هیچ توضیح، شرایط یا زمینه‌ای را که در پیام نیست از خودت نساز."""
+    memo_hint = f"\nدر پیام برای «{who}» فاتحه خواسته شده است." if who else ""
 
     def write(extra=""):
         if match:                                  # پیام مشابه الگو: متن الگو، با جایگزینی اطلاعات پیام
@@ -460,16 +542,17 @@ def process_incoming(raw):
 ۳. جمله‌هایی که با پیام تناقض دارند (مثلاً خیرِ گمنام وقتی نام در پیام هست، یا مبلغ/عددی که در پیام نیست) اصلاح یا حذف شوند.
 ۴. اگر در الگو «.....» هست، از پیام پر کن؛ اگر پیام نداشت، جمله را بدون آن نام بازنویسی کن.
 ۵. هیچ مبلغ، نام، تاریخ، مکان یا شماره‌ای را از خودت اضافه نکن؛ هر عدد الگو که در پیام جدید نیست حذف شود. مبلغ را به حروف فارسی بنویس.
-۶. ساختار را حفظ کن: عنوان کوتاه با ایموجی، بند اصلی، بند دعا{'، و جمله‌ی قدردانی پایانی' if match.get('thanks') else ' (بدون جمله‌ی قدردانی)'}. بند فاتحه فقط اگر در پیام درباره‌ی درگذشته آمده است.
+۶. ساختار را حفظ کن: عنوان کوتاه با ایموجی، بند اصلی، بند دعا{'، و جمله‌ی قدردانی پایانی' if match.get('thanks') else ' (بدون جمله‌ی قدردانی)'}.
 ۷. شماره حساب، شماره کارت، کد دستوری، تلفن و آدرس را ننویس؛ برنامه خودش اضافه می‌کند.
 ۸. فقط متن پست را بنویس، بدون توضیح و بدون امضای انتهایی. بین بندها یک خط خالی بگذار.
+{common_rules}
 
 --- الگو ---
 {tpl_text(match)}
 --- پایان الگو ---
 
 پیام جدید:
-\"\"\"{raw}\"\"\"{extra}"""
+\"\"\"{raw}\"\"\"{memo_hint}{extra}"""
             return ai(prompt, temperature=0.3), allowed
         # پیام متفاوت از الگوها: نوشتن پست تازه با الگوگیری از نمونه‌های نزدیک
         sims = []
@@ -489,41 +572,49 @@ def process_incoming(raw):
 ۱. جمله‌های نمونه‌ها را کپی نکن؛ فقط از ساختار و لحن الهام بگیر و محتوا را بر اساس پیام جدید بنویس.
 ۲. هیچ مبلغ، نام، تاریخ، مکان، شماره یا ادعای واقعی را از خودت اضافه نکن؛ فقط اطلاعات پیام. مبلغ را به حروف فارسی بنویس.
 ۳. در بند دعا «به حرمتِ ...» را با موضوع متناسب انتخاب کن (یکی از معصومین مرتبط با موضوع، یا تعبیری مثل «به حرمتِ دست‌های بخشنده»). حدیث یا آیه از خودت نیاور.
-۴. اگر در پیام از درگذشته‌ای نام برده شده، درخواست فاتحه را در بند اصلی بیاور.
-۵. شماره حساب، شماره کارت، کد دستوری، تلفن و آدرس را ننویس؛ برنامه خودش اضافه می‌کند.
-۶. فقط متن پست؛ بدون توضیح و بدون امضای انتهایی. بین بندها یک خط خالی بگذار.
+۴. شماره حساب، شماره کارت، کد دستوری، تلفن و آدرس را ننویس؛ برنامه خودش اضافه می‌کند.
+۵. فقط متن پست؛ بدون توضیح و بدون امضای انتهایی. بین بندها یک خط خالی بگذار.
+{common_rules}
 
 {examples}
 
 پیام جدید:
-\"\"\"{raw}\"\"\"{extra}"""
+\"\"\"{raw}\"\"\"{memo_hint}{extra}"""
         return ai(prompt, temperature=0.8), allowed
 
     def clean_post(p):
-        return _strip_payment_lines(p.strip().strip("`").strip())
+        return strip_fateha(_strip_payment_lines(p.strip().strip("`").strip()))
+
+    def find_problems(p, allowed):
+        pr = []
+        if _title_bad(p):
+            pr.append("خط اول پست باید عنوان کوتاه (حداکثر ۵ کلمه) همراه ایموجی باشد.")
+        if _nums(p) - allowed:
+            pr.append("عددهای " + "، ".join(sorted(_nums(p) - allowed)) + " در پیام نبود؛ آن‌ها را حذف کن.")
+        if occasions_in(p) - occ_msg:
+            pr.append("اشاره‌ی مناسبتی (" + "، ".join(sorted(occasions_in(p) - occ_msg)) + ") در پیام نبود؛ آن را حذف کن.")
+        return pr
 
     post, allowed = write()
     post = clean_post(post)
-    problems = []
-    if _title_bad(post):
-        problems.append("خط اول پست باید عنوان کوتاه (حداکثر ۵ کلمه) همراه ایموجی باشد.")
-    if _nums(post) - allowed:
-        problems.append("عددهای " + "، ".join(sorted(_nums(post) - allowed)) + " در پیام نبود؛ آن‌ها را حذف کن.")
+    problems = find_problems(post, allowed)
     if problems:                                   # یک بار تلاش دوباره
         post2, allowed2 = write("\n\nتذکر: در تلاش قبلی این ایراد بود: " + " ".join(problems) + " دوباره و درست بنویس.")
         post2 = clean_post(post2)
-        if not _title_bad(post2) and not (_nums(post2) - allowed2):
-            post, allowed = post2, allowed2
-        elif not _title_bad(post2):
+        if len(find_problems(post2, allowed2)) <= len(problems):
             post, allowed = post2, allowed2
     warns = []
+    left = find_problems(post, allowed)
     if _nums(post) - allowed:
         warns.append("⚠️ در این پست عددی هست که در پیام اصلی نبود: " + "، ".join(sorted(_nums(post) - allowed)) + "؛ قبل از انتشار بررسی کنید.")
+    if occasions_in(post) - occ_msg:
+        warns.append("⚠️ در این پست اشاره‌ی مناسبتی (" + "، ".join(sorted(occasions_in(post) - occ_msg)) + ") هست که در پیام نبود؛ بررسی کنید.")
     if _title_bad(post):
         warns.append("⚠️ عنوان پست شکل استاندارد ندارد؛ بررسی کنید.")
-    # اطلاعات پرداخت (شماره حساب/کارت/کد دستوری/تلفن/آدرس) فقط برای «درخواست»ها و کاملاً ثابت، توسط برنامه اضافه می‌شود
+    if who:                                        # جمله‌ی ثابت فاتحه، قبل از بند دعا
+        post = insert_fateha(post, who)
     final = post
-    if kind == "appeal":
+    if kind == "appeal":                           # اطلاعات پرداخت: ثابت و بدون دخالت مدل
         extra_block = match["extra"] if match else _tpl_data().get("default_extra", "")
         if extra_block:
             final += "\n\n" + extra_block
@@ -531,6 +622,8 @@ def process_incoming(raw):
             warns.append("⚠️ شماره کارت یا کد دستوری در پست کامل نیست؛ حتماً بررسی کنید.")
     final += "\n\n" + FOOTER
     src = f"الگوی «{match['topic']}»" if match else "پست تازه با الگوگیری از نمونه‌ها"
+    if who:
+        src += f" | فاتحه برای «{who}»"
     return final, ("\n".join(warns) or None, src)
 
 def handle_bundle(b, st):

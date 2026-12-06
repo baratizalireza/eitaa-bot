@@ -167,22 +167,53 @@ def bale_download(file_id):
     name = os.path.basename(path) or "photo.jpg"
     return content, name, (mimetypes.guess_type(name)[0] or "image/jpeg")
 
-def ai(prompt, js=False, model=None, temperature=0.4, effort=None):
+def _wait_from(text):
+    """از پیام خطای 429 مدت انتظار را می‌خواند (مثلاً «try again in 15.3s» یا «2m3.5s» یا «800ms»)."""
+    m = re.search(r"try again in\s+(?:(\d+)m)?\s*([\d.]+)(ms|s)", text)
+    if not m:
+        return 20.0
+    sec = float(m.group(2)) / (1000 if m.group(3) == "ms" else 1) + 60 * int(m.group(1) or 0)
+    return min(sec + 2, 75.0)
+
+def ai(prompt, js=False, model=None, temperature=0.4, effort=None, max_tokens=None):
     body = {"model": model or MODEL, "messages": [{"role": "user", "content": prompt}], "temperature": temperature}
     if effort:
-        body["reasoning_effort"] = effort       # مدل‌های gpt-oss: low | medium | high (دقت بیشتر = فکر کردن بیشتر)
-    def call(b):
-        return requests.post("https://api.groq.com/openai/v1/chat/completions",
-                             headers={"Authorization": f"Bearer {GROQ}"}, json=b, timeout=180)
-    r = call(body)
-    if not r.ok and effort and "reasoning" in r.text.lower():
+        body["reasoning_effort"] = effort       # مدل‌های gpt-oss: low | medium | high
+    if max_tokens:
+        body["max_completion_tokens"] = max_tokens
+    def call():
+        for attempt in range(5):               # سقف توکن در دقیقه (۸۰۰۰) پر شد: صبر و تلاش دوباره
+            r = requests.post("https://api.groq.com/openai/v1/chat/completions",
+                              headers={"Authorization": f"Bearer {GROQ}"}, json=body, timeout=180)
+            if r.status_code == 429 and attempt < 4:
+                w = _wait_from(r.text)
+                print(f"429: waiting {w:.0f}s")
+                time.sleep(w)
+                continue
+            return r
+    r = call()
+    if not r.ok and ("reasoning" in r.text.lower()) and "reasoning_effort" in body:
         body.pop("reasoning_effort")
-        r = call(body)
+        r = call()
     if not r.ok:
         raise RuntimeError(f"Groq {r.status_code}: {r.text[:300]}")
-    t = r.json()["choices"][0]["message"]["content"].strip()
+    ch = r.json()["choices"][0]
+    t = (ch["message"].get("content") or "").strip()
+    if (not t or ch.get("finish_reason") == "length") and not js:
+        # فکر کردن طولانی بودجه‌ی پاسخ را خورده (پاسخ خالی یا نیمه‌کاره): با فکر کمتر و بودجه‌ی بیشتر دوباره
+        body["reasoning_effort"] = "low"
+        body["max_completion_tokens"] = int((max_tokens or 3000) * 1.6)
+        r = call()
+        if not r.ok:
+            raise RuntimeError(f"Groq {r.status_code}: {r.text[:300]}")
+        ch = r.json()["choices"][0]
+        t = (ch["message"].get("content") or "").strip()
+        if not t or ch.get("finish_reason") == "length":
+            raise RuntimeError("پاسخ مدل خالی یا نیمه‌کاره بود (finish_reason=%s)" % ch.get("finish_reason"))
     if js:
         m = re.search(r"\{.*\}", t, re.S)   # استخراج JSON از میان متن
+        if not m:
+            raise RuntimeError("پاسخ مدل JSON نبود")
         return json.loads(m.group(0))
     return t
 
@@ -452,7 +483,10 @@ OCCASIONS = {
 }
 def _nz(x):
     return x.replace("\u200c", "").replace("ي", "ی").replace("ك", "ک")
-_OCC_RE = {k: re.compile("|".join("(?<![\u0600-\u06FF])" + re.escape(_nz(w)) for w in ws)) for k, ws in OCCASIONS.items()}
+_KW_EXCEPT = {"سرما": "(?!یه)", "فرش": "(?!ت)"}   # «سرمایه»، «فرشته» و مانند آن‌ها مناسبت/کالا نیستند
+def _kw(w):
+    return "(?<![\u0600-\u06FF])" + re.escape(_nz(w)) + _KW_EXCEPT.get(w, "")
+_OCC_RE = {k: re.compile("|".join(_kw(w) for w in ws)) for k, ws in OCCASIONS.items()}
 def occasions_in(text):
     t = _nz(text)
     return {k for k, rx in _OCC_RE.items() if rx.search(t)}
@@ -486,6 +520,8 @@ SCEN_LABEL = {"received": "دریافت کمک از خیر (پول یا کالا
               "appeal": "درخواست کمک / فراخوان"}
 
 def scenario_of(t):
+    if t.get("scenario") in SCEN_LABEL:               # برچسب وضعیت در خود templates.json
+        return t["scenario"]
     if t["kind"] == "appeal":
         return "appeal"
     return "received" if t["topic"] in RECEIVED_TOPICS else "done"
@@ -496,7 +532,7 @@ _ITEMS = ["برنج", "روغن", "قند", "چای", "ماکارونی", "حب�
           "کتاب", "دفتر", "لوازم تحریر", "کیف", "جهیزیه", "یخچال", "ویلچر", "پوشک", "شیرخشک", "دارو", "اسباب‌بازی",
           "مواد غذایی", "افطاری", "میوه", "شیرینی", "فرش", "وام", "اجاره"]
 def _rx(words):
-    return re.compile("|".join("(?<![\u0600-\u06FF])" + re.escape(_nz(w)) for w in words))
+    return re.compile("|".join(_kw(w) for w in words))
 _DONE_RX, _ITEM_RX = _rx(_DONE_ROOTS), _rx(_ITEMS)
 def _hits(rx, text):
     return {m.group(0) for m in rx.finditer(_nz(text))}
@@ -507,17 +543,23 @@ def occasion_words(text):
     out = []
     for k, ws in OCCASIONS.items():
         for w in ws:
-            if re.search("(?<![\u0600-\u06FF])" + re.escape(_nz(w)), t):
+            if re.search(_kw(w), t):
                 out.append(w)
                 break
     return out
 
 def parse_out(t):
     """خروجی مدل: بخش‌های ### FACTS / ### DROPPED / ### POST."""
-    m = re.search(r"###\s*POST\s*\n(.*)", t, re.S | re.I)
-    post = (m.group(1) if m else t).strip().strip("`").strip()
+    m = re.search(r"^[#*\s]*POST[\s:*#]*$", t, re.M | re.I) or re.search(r"###\s*POST[ \t:]*", t, re.I)
+    if m:
+        post = t[m.end():]
+    else:                                          # سرتیتر POST نبود: سرتیترها و بخش‌های FACTS/DROPPED را کنار بگذار
+        post = re.sub(r"###\s*FACTS.*?(?=###\s*DROPPED|\Z)", "", t, flags=re.S | re.I)
+        post = re.sub(r"###\s*DROPPED.*?(\n\s*\n|\Z)", "", post, flags=re.S | re.I)
+        post = "\n".join(l for l in post.split("\n") if not l.strip().startswith("###"))
+    post = post.strip().strip("`").strip()
     post = re.sub(r"^(<<<|\"\"\")\s*|\s*(>>>|\"\"\")$", "", post).strip()
-    d = re.search(r"###\s*DROPPED\s*\n(.*?)(?=###\s*POST)", t, re.S | re.I)
+    d = re.search(r"###\s*DROPPED\s*\n(.*?)(?=###\s*POST|\Z)", t, re.S | re.I)
     dropped = d.group(1).strip() if d else ""
     return post, dropped
 
@@ -565,7 +607,7 @@ def process_incoming(raw):
 - match: شماره‌ی موضوعی که هم موضوع و هم «وضعیت»‌اش با پیام یکی است. اگر پیام «received» است و موضوع اختصاصی نیست، موضوع «کمک مالی» (received) را انتخاب کن. در غیر این صورت null.
 - similar: موضوع‌های هم‌وضعیت که به پیام نزدیک‌ترند.
 - memorial: اگر پیام می‌گوید کمک به نیت شادی روح فرد درگذشته‌ای است یا فاتحه خواسته، یک عبارت کوتاه فارسی بنویس که جای خالی جمله‌ی «برای شادی روح ____، فاتحه‌ای ... قرائت فرمایند» را پر کند و فقط از اطلاعات پیام بسازد؛ در غیر این صورت null.
-  نمونه‌ها: «پدر مرحوم خیر گرامی»، «مادر مرحومه‌ی خیر گرامی»، «همسر مرحوم خیر گرامی»، «مرحوم آقای محمد احمدی، پدر خیر گرامی» (نام فقط اگر در پیام آمده). اگر نام خیر در پیام آمده می‌توانی به‌جای «خیر گرامی» بنویسی «آقای ...». نسبت و جنسیت (مرحوم/مرحومه) را دقیقاً از پیام بگیر.""", js=True, temperature=0.1, effort="medium")
+  نمونه‌ها: «پدر مرحوم خیر گرامی»، «مادر مرحومه‌ی خیر گرامی»، «همسر مرحوم خیر گرامی»، «مرحوم آقای محمد احمدی، پدر خیر گرامی» (نام فقط اگر در پیام آمده). اگر نام خیر در پیام آمده می‌توانی به‌جای «خیر گرامی» بنویسی «آقای ...». نسبت و جنسیت (مرحوم/مرحومه) را دقیقاً از پیام بگیر.""", js=True, temperature=0.1, effort="low", max_tokens=900)
     if not res.get("relevant"):
         return None
     scen = res.get("scenario") if res.get("scenario") in SCEN_LABEL else ("appeal" if res.get("kind") == "appeal" else "received")
@@ -619,7 +661,7 @@ def process_incoming(raw):
 
 پیام جدید:
 \"\"\"{raw}\"\"\"{extra}"""
-            return ai(prompt, temperature=0.3, effort="high"), allowed
+            return ai(prompt, temperature=0.3, effort="medium", max_tokens=3000), allowed
         # پیام متفاوت از الگوها: نوشتن پست تازه با الگوگیری از نمونه‌های نزدیک (هم‌وضعیت)
         sims = []
         for v in (res.get("similar") or []):
@@ -640,7 +682,7 @@ def process_incoming(raw):
 
 پیام جدید:
 \"\"\"{raw}\"\"\"{extra}"""
-        return ai(prompt, temperature=0.7, effort="high"), allowed
+        return ai(prompt, temperature=0.7, effort="medium", max_tokens=3000), allowed
 
     def clean_post(p):
         return strip_fateha(_strip_payment_lines(p.strip()))
@@ -673,6 +715,8 @@ def process_incoming(raw):
         post2 = clean_post(post2)
         if len(find_problems(post2, allowed2)) <= len(problems):
             post, allowed, dropped = post2, allowed2, dropped2
+    if len(post.strip()) < 80 or len(post.split("\n\n")) < 2:
+        raise RuntimeError("مدل متن کاملی تولید نکرد (پست خالی یا بسیار کوتاه بود).")
     left = find_problems(post, allowed)
     warns = ["⚠️ " + x for x in left]
     if who:                                        # جمله‌ی ثابت فاتحه، قبل از بند دعا
@@ -803,17 +847,27 @@ def poll():
         bundles = []
         for x in lst:
             if bundles and x["date"] - bundles[-1][-1]["date"] <= WINDOW:
-                bundles[-1].append(x)
-            else:
-                bundles.append([x])
+                has_text = any(y["text"] for y in bundles[-1])
+                if (not x["text"]) or (not has_text):      # عکسِ بدون متن، یا اولین متنِ گروهی که فقط عکس دارد
+                    bundles[-1].append(x)
+                    continue
+            bundles.append([x])                           # متنِ تازه = پست تازه
         for b in bundles:
             if now - b[-1]["date"] < WINDOW:
                 continue            # هنوز ممکن است پیام بعدی (عکس یا متن) برسد؛ در اجرای بعدی بررسی می‌شود
+            key = str(b[0]["uid"])
             try:
                 handle_bundle(b, st)
+                st.setdefault("fails", {}).pop(key, None)
             except Exception as ex:
                 print("error:", ex)
-                tell_owner(f"⚠️ خطا در پردازش پیام: {ex}")
+                n = st.setdefault("fails", {}).get(key, 0) + 1
+                st["fails"][key] = n
+                if n < 3:                                  # در اجرای بعدی (۵ دقیقه‌ی دیگر) دوباره تلاش می‌شود
+                    tell_owner(f"⚠️ خطای موقت در پردازش پیام ({n} از ۳): {ex}\nربات در اجرای بعدی دوباره تلاش می‌کند.")
+                    continue
+                st["fails"].pop(key, None)
+                tell_owner(f"❌ پردازش این پیام ۳ بار ناموفق بود و رها شد: {ex}\nلطفاً پیام را دوباره بفرستید.")
             done.update(x["uid"] for x in b)
     # جلو بردن offset فقط تا اولین پیام پردازش‌نشده
     off = st["offset"]

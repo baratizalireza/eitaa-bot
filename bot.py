@@ -168,14 +168,49 @@ def bale_download(file_id):
 # ---------- مدل‌های هوش مصنوعی: اول OpenRouter، بعد Groq (خودکار؛ اگر یکی خطا داد، بعدی) ----------
 OR_KEY = E.get("OPENROUTER_API_KEY", "").strip()
 GROQ_KEY = E.get("GROQ_API_KEY", "").strip()
-_DEFAULT_OR = ("deepseek/deepseek-v4-flash:free,moonshotai/kimi-k2.6:free,qwen/qwen3-next-80b-a3b-instruct:free,"
-               "openai/gpt-oss-120b:free,z-ai/glm-4.5-air:free")
-OR_MODELS = [m.strip() for m in (E.get("OPENROUTER_MODELS") or _DEFAULT_OR).split(",") if m.strip()]
+_DEFAULT_OR = ("google/gemma-4-31b-it:free,nvidia/nemotron-3-ultra-550b-a55b:free,google/gemma-4-26b-a4b-it:free,"
+               "nvidia/nemotron-3.5-lightning:free,openrouter/free")
+# فهرست مدل‌های رایگان OpenRouter هر ماه عوض می‌شود؛ پس هر بار از فهرست زنده‌ی خود OpenRouter انتخاب می‌کنیم.
+# اولویت (برای نوشتن فارسی): هر چه زودتر در این فهرست، بهتر. مدل‌های کوچک/کدنویسی/تصویری کنار گذاشته می‌شوند.
+_OR_PREF = ["gemma-4-31b", "nemotron-3-ultra", "gemma-4-26b", "deepseek", "qwen", "kimi", "glm", "llama-3.3-70b",
+            "gpt-oss-120b", "mistral", "nemotron-3.5-lightning", "xing", "dots"]
+_OR_SKIP = re.compile(r"code|coder|1\.7b|2\.6b|1\.2b|3b-|guard|safety|-vl|omni|lyria|embed|whisper|audio|image|flint|stealth|nano|lfm", re.I)
+OR_PINNED = [m.strip() for m in (E.get("OPENROUTER_MODELS") or "").split(",") if m.strip()]
+_OR_CACHE = None
+
+def _or_models():
+    """اگر OPENROUTER_MODELS را دستی تنظیم کرده باشید همان؛ وگرنه از فهرست زنده‌ی OpenRouter، وگرنه پیش‌فرض."""
+    global _OR_CACHE
+    if OR_PINNED:
+        return OR_PINNED
+    if _OR_CACHE is None:
+        found = []
+        try:
+            data = requests.get("https://openrouter.ai/api/v1/models", timeout=25).json()["data"]
+            cand = []
+            for m in data:
+                p = m.get("pricing") or {}
+                try:
+                    free = float(p.get("prompt", 1)) == 0 and float(p.get("completion", 1)) == 0
+                except Exception:
+                    free = False
+                arch = m.get("architecture") or {}
+                if (not free or not str(m["id"]).endswith(":free") or _OR_SKIP.search(m["id"])
+                        or "text" not in (arch.get("output_modalities") or ["text"]) or (m.get("context_length") or 0) < 30000):
+                    continue
+                rank = next((i for i, k in enumerate(_OR_PREF) if k in m["id"]), 99)
+                cand.append((rank, -(m.get("context_length") or 0), m["id"]))
+            found = [c[2] for c in sorted(cand)[:6]]
+        except Exception as ex:
+            print("openrouter model discovery failed:", ex)
+        _OR_CACHE = (found or [m.strip() for m in _DEFAULT_OR.split(",") if m.strip() and m.strip() != "openrouter/free"]) + ["openrouter/free"]
+    return _OR_CACHE
+
 GROQ_MODELS = [m.strip() for m in (E.get("GROQ_MODELS") or "openai/gpt-oss-120b").split(",") if m.strip()]
 LAST_MODEL = ""
 
 def _chain():
-    return ([("openrouter", m) for m in OR_MODELS] if OR_KEY else []) + ([("groq", m) for m in GROQ_MODELS] if GROQ_KEY else [])
+    return ([("openrouter", m) for m in _or_models()] if OR_KEY else []) + ([("groq", m) for m in GROQ_MODELS] if GROQ_KEY else [])
 
 def _wait_from(text):
     """از پیام خطای 429 مدت انتظار را می‌خواند (مثلاً «try again in 15.3s»)."""
@@ -189,7 +224,8 @@ def _call_one(prov, model, prompt, temperature, effort, max_tokens):
     if prov == "openrouter":
         url = "https://openrouter.ai/api/v1/chat/completions"
         headers = {"Authorization": f"Bearer {OR_KEY}", "HTTP-Referer": "https://github.com", "X-Title": "eitaa-admin-bot"}
-        body = {"model": model, "messages": msgs, "temperature": temperature, "max_tokens": max_tokens}
+        body = {"model": model, "messages": msgs, "temperature": temperature, "max_tokens": max_tokens * 2,
+                "reasoning": {"effort": "low"}}
     else:
         url = "https://api.groq.com/openai/v1/chat/completions"
         headers = {"Authorization": f"Bearer {GROQ_KEY}"}
@@ -201,6 +237,9 @@ def _call_one(prov, model, prompt, temperature, effort, max_tokens):
         r = requests.post(url, headers=headers, json=body, timeout=150)
         if r.status_code == 429 and prov == "groq" and attempt < 3:     # سقف توکن در دقیقه: صبر و تلاش دوباره
             time.sleep(_wait_from(r.text))
+            continue
+        if r.status_code == 400 and "reasoning" in body and "reasoning" in r.text.lower():
+            body.pop("reasoning")                                       # این مدل پارامتر reasoning را نمی‌پذیرد
             continue
         break
     if not r.ok:

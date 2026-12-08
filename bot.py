@@ -174,7 +174,7 @@ _DEFAULT_OR = ("google/gemma-4-31b-it:free,nvidia/nemotron-3-ultra-550b-a55b:fre
 # اولویت (برای نوشتن فارسی): هر چه زودتر در این فهرست، بهتر. مدل‌های کوچک/کدنویسی/تصویری کنار گذاشته می‌شوند.
 _OR_PREF = ["gemma-4-31b", "nemotron-3-ultra", "gemma-4-26b", "deepseek", "qwen", "kimi", "glm", "llama-3.3-70b",
             "gpt-oss-120b", "mistral", "nemotron-3.5-lightning", "xing", "dots"]
-_OR_SKIP = re.compile(r"code|coder|1\.7b|2\.6b|1\.2b|3b-|guard|safety|-vl|omni|lyria|embed|whisper|audio|image|flint|stealth|nano|lfm", re.I)
+_OR_SKIP = re.compile(r"code|coder|1\.7b|2\.6b|1\.2b|3b-|guard|safety|-vl|omni|lyria|embed|whisper|audio|image|flint|stealth|nano|lfm|toolcall|tool-call|router|moderation", re.I)
 OR_PINNED = [m.strip() for m in (E.get("OPENROUTER_MODELS") or "").split(",") if m.strip()]
 _OR_CACHE = None
 
@@ -200,14 +200,15 @@ def _or_models():
                     continue
                 rank = next((i for i, k in enumerate(_OR_PREF) if k in m["id"]), 99)
                 cand.append((rank, -(m.get("context_length") or 0), m["id"]))
-            found = [c[2] for c in sorted(cand)[:6]]
+            found = [c[2] for c in sorted(cand)[:3]]
         except Exception as ex:
             print("openrouter model discovery failed:", ex)
-        _OR_CACHE = (found or [m.strip() for m in _DEFAULT_OR.split(",") if m.strip() and m.strip() != "openrouter/free"]) + ["openrouter/free"]
+        _OR_CACHE = found or [m.strip() for m in _DEFAULT_OR.split(",") if m.strip() and m.strip() != "openrouter/free"][:3]
     return _OR_CACHE
 
 GROQ_MODELS = [m.strip() for m in (E.get("GROQ_MODELS") or "openai/gpt-oss-120b").split(",") if m.strip()]
 LAST_MODEL = ""
+_BAD = set()
 
 def _chain():
     return ([("openrouter", m) for m in _or_models()] if OR_KEY else []) + ([("groq", m) for m in GROQ_MODELS] if GROQ_KEY else [])
@@ -234,7 +235,7 @@ def _call_one(prov, model, prompt, temperature, effort, max_tokens):
             body["reasoning_effort"] = effort
     r = None
     for attempt in range(4):
-        r = requests.post(url, headers=headers, json=body, timeout=150)
+        r = requests.post(url, headers=headers, json=body, timeout=(60 if prov == "openrouter" else 150))
         if r.status_code == 429 and prov == "groq" and attempt < 3:     # سقف توکن در دقیقه: صبر و تلاش دوباره
             time.sleep(_wait_from(r.text))
             continue
@@ -262,7 +263,8 @@ def ai(prompt, js=False, temperature=0.4, effort="low", max_tokens=2500, model=N
     if not chain:
         raise RuntimeError("هیچ کلید هوش مصنوعی تنظیم نشده است (OPENROUTER_API_KEY یا GROQ_API_KEY).")
     errs = []
-    for prov, mdl in chain:
+    live = [c for c in chain if c not in _BAD] or chain       # مدل‌های ناسالمِ همین اجرا کنار گذاشته می‌شوند
+    for prov, mdl in live:
         try:
             t = _call_one(prov, mdl, prompt, temperature, effort, max_tokens)
             if js:
@@ -276,6 +278,7 @@ def ai(prompt, js=False, temperature=0.4, effort="low", max_tokens=2500, model=N
             return out
         except Exception as ex:
             msg = str(ex)[:150]
+            _BAD.add((prov, mdl))
             print(f"ai fail {prov}/{mdl}: {msg}")
             if "data policy" in msg.lower():
                 msg += " (در تنظیمات حریم خصوصی OpenRouter استفاده از مدل‌های رایگان را فعال کنید)"

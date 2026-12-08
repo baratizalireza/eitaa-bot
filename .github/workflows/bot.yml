@@ -18,7 +18,10 @@ jobs:
       ALLOWED_IDS: ${{ secrets.ALLOWED_IDS }}
       EITAA_TOKEN: ${{ secrets.EITAA_TOKEN }}
       EITAA_CHAT_ID: ${{ secrets.EITAA_CHAT_ID }}
+      OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
       GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+      OPENROUTER_MODELS: ${{ vars.OPENROUTER_MODELS }}
+      GROQ_MODELS: ${{ vars.GROQ_MODELS }}
       AUTO_PUBLISH: ${{ vars.AUTO_PUBLISH || 'true' }}
       NEWS_FEEDS: ${{ vars.NEWS_FEEDS }}
       NEWS_TOPIC: ${{ vars.NEWS_TOPIC }}

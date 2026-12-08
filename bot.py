@@ -14,8 +14,6 @@ BALE = E["BALE_TOKEN"]
 OWNER = int(E["OWNER_ID"])                       # شناسه عددی شما در بله
 ALLOWED = {int(x) for x in E.get("ALLOWED_IDS", "").split(",") if x.strip()} | {OWNER}
 EITAA_TOKEN, EITAA_CHAT = E["EITAA_TOKEN"], E["EITAA_CHAT_ID"]
-GROQ, MODEL = E["GROQ_API_KEY"], E.get("GROQ_MODEL", "openai/gpt-oss-120b")
-HADITH_MODEL = E.get("HADITH_MODEL", MODEL)   # برای حدیث می‌توانید مدل دیگری بگذارید
 WINDOW = int(E.get("BUNDLE_WINDOW", "60"))   # ثانیه: پیام‌های پشت‌سرهم یک فرستنده در این فاصله یک پست حساب می‌شوند
 IMAGE_AUTO = E.get("IMAGE_AUTO_PUBLISH", "false").lower() == "true"   # عکس‌ها پیش‌فرض با تأیید دستی
 AUTO = E.get("AUTO_PUBLISH", "true").lower() == "true"   # false = همیشه با تأیید شما
@@ -167,55 +165,83 @@ def bale_download(file_id):
     name = os.path.basename(path) or "photo.jpg"
     return content, name, (mimetypes.guess_type(name)[0] or "image/jpeg")
 
+# ---------- مدل‌های هوش مصنوعی: اول OpenRouter، بعد Groq (خودکار؛ اگر یکی خطا داد، بعدی) ----------
+OR_KEY = E.get("OPENROUTER_API_KEY", "").strip()
+GROQ_KEY = E.get("GROQ_API_KEY", "").strip()
+_DEFAULT_OR = ("deepseek/deepseek-v4-flash:free,moonshotai/kimi-k2.6:free,qwen/qwen3-next-80b-a3b-instruct:free,"
+               "openai/gpt-oss-120b:free,z-ai/glm-4.5-air:free")
+OR_MODELS = [m.strip() for m in (E.get("OPENROUTER_MODELS") or _DEFAULT_OR).split(",") if m.strip()]
+GROQ_MODELS = [m.strip() for m in (E.get("GROQ_MODELS") or "openai/gpt-oss-120b").split(",") if m.strip()]
+LAST_MODEL = ""
+
+def _chain():
+    return ([("openrouter", m) for m in OR_MODELS] if OR_KEY else []) + ([("groq", m) for m in GROQ_MODELS] if GROQ_KEY else [])
+
 def _wait_from(text):
-    """از پیام خطای 429 مدت انتظار را می‌خواند (مثلاً «try again in 15.3s» یا «2m3.5s» یا «800ms»)."""
+    """از پیام خطای 429 مدت انتظار را می‌خواند (مثلاً «try again in 15.3s»)."""
     m = re.search(r"try again in\s+(?:(\d+)m)?\s*([\d.]+)(ms|s)", text)
     if not m:
         return 20.0
-    sec = float(m.group(2)) / (1000 if m.group(3) == "ms" else 1) + 60 * int(m.group(1) or 0)
-    return min(sec + 2, 75.0)
+    return min(float(m.group(2)) / (1000 if m.group(3) == "ms" else 1) + 60 * int(m.group(1) or 0) + 2, 60.0)
 
-def ai(prompt, js=False, model=None, temperature=0.4, effort=None, max_tokens=None):
-    body = {"model": model or MODEL, "messages": [{"role": "user", "content": prompt}], "temperature": temperature}
-    if effort:
-        body["reasoning_effort"] = effort       # مدل‌های gpt-oss: low | medium | high
-    if max_tokens:
-        body["max_completion_tokens"] = max_tokens
-    def call():
-        for attempt in range(5):               # سقف توکن در دقیقه (۸۰۰۰) پر شد: صبر و تلاش دوباره
-            r = requests.post("https://api.groq.com/openai/v1/chat/completions",
-                              headers={"Authorization": f"Bearer {GROQ}"}, json=body, timeout=180)
-            if r.status_code == 429 and attempt < 4:
-                w = _wait_from(r.text)
-                print(f"429: waiting {w:.0f}s")
-                time.sleep(w)
-                continue
-            return r
-    r = call()
-    if not r.ok and ("reasoning" in r.text.lower()) and "reasoning_effort" in body:
-        body.pop("reasoning_effort")
-        r = call()
+def _call_one(prov, model, prompt, temperature, effort, max_tokens):
+    msgs = [{"role": "user", "content": prompt}]
+    if prov == "openrouter":
+        url = "https://openrouter.ai/api/v1/chat/completions"
+        headers = {"Authorization": f"Bearer {OR_KEY}", "HTTP-Referer": "https://github.com", "X-Title": "eitaa-admin-bot"}
+        body = {"model": model, "messages": msgs, "temperature": temperature, "max_tokens": max_tokens}
+    else:
+        url = "https://api.groq.com/openai/v1/chat/completions"
+        headers = {"Authorization": f"Bearer {GROQ_KEY}"}
+        body = {"model": model, "messages": msgs, "temperature": temperature, "max_completion_tokens": max_tokens}
+        if effort and "gpt-oss" in model:
+            body["reasoning_effort"] = effort
+    r = None
+    for attempt in range(4):
+        r = requests.post(url, headers=headers, json=body, timeout=150)
+        if r.status_code == 429 and prov == "groq" and attempt < 3:     # سقف توکن در دقیقه: صبر و تلاش دوباره
+            time.sleep(_wait_from(r.text))
+            continue
+        break
     if not r.ok:
-        raise RuntimeError(f"Groq {r.status_code}: {r.text[:300]}")
-    ch = r.json()["choices"][0]
+        raise RuntimeError(f"HTTP {r.status_code}: {r.text[:200]}")
+    j = r.json()
+    if "choices" not in j:
+        raise RuntimeError(str(j.get("error") or j)[:200])
+    ch = j["choices"][0]
     t = (ch["message"].get("content") or "").strip()
-    if (not t or ch.get("finish_reason") == "length") and not js:
-        # فکر کردن طولانی بودجه‌ی پاسخ را خورده (پاسخ خالی یا نیمه‌کاره): با فکر کمتر و بودجه‌ی بیشتر دوباره
-        body["reasoning_effort"] = "low"
-        body["max_completion_tokens"] = int((max_tokens or 3000) * 1.6)
-        r = call()
-        if not r.ok:
-            raise RuntimeError(f"Groq {r.status_code}: {r.text[:300]}")
-        ch = r.json()["choices"][0]
-        t = (ch["message"].get("content") or "").strip()
-        if not t or ch.get("finish_reason") == "length":
-            raise RuntimeError("پاسخ مدل خالی یا نیمه‌کاره بود (finish_reason=%s)" % ch.get("finish_reason"))
-    if js:
-        m = re.search(r"\{.*\}", t, re.S)   # استخراج JSON از میان متن
-        if not m:
-            raise RuntimeError("پاسخ مدل JSON نبود")
-        return json.loads(m.group(0))
+    if not t:
+        raise RuntimeError("پاسخ خالی بود")
+    if ch.get("finish_reason") == "length":
+        raise RuntimeError("پاسخ نیمه‌کاره بود (length)")
     return t
+
+def ai(prompt, js=False, temperature=0.4, effort="low", max_tokens=2500, model=None):
+    """به ترتیب فهرست مدل‌ها (OpenRouter سپس Groq) امتحان می‌کند تا پاسخ سالم بگیرد."""
+    global LAST_MODEL
+    chain = _chain()
+    if not chain:
+        raise RuntimeError("هیچ کلید هوش مصنوعی تنظیم نشده است (OPENROUTER_API_KEY یا GROQ_API_KEY).")
+    errs = []
+    for prov, mdl in chain:
+        try:
+            t = _call_one(prov, mdl, prompt, temperature, effort, max_tokens)
+            if js:
+                m = re.search(r"\{.*\}", t, re.S)
+                if not m:
+                    raise RuntimeError("پاسخ JSON نبود")
+                out = json.loads(m.group(0))
+            else:
+                out = t
+            LAST_MODEL = f"{prov}/{mdl}"
+            return out
+        except Exception as ex:
+            msg = str(ex)[:150]
+            print(f"ai fail {prov}/{mdl}: {msg}")
+            if "data policy" in msg.lower():
+                msg += " (در تنظیمات حریم خصوصی OpenRouter استفاده از مدل‌های رایگان را فعال کنید)"
+            errs.append(f"{prov}/{mdl}: {msg}")
+    raise RuntimeError("همه‌ی مدل‌ها ناموفق بودند:\n" + "\n".join(errs[-4:]))
 
 # ---------- ذخیره‌ی رمزنگاری‌شده‌ی متن پیش‌نویس در حالت ویرایش ----------
 # فایل state.json در مخزن عمومی است؛ پس متن پیش‌نویس (نام خیر، مبلغ) هرگز به‌صورت خام در آن نوشته نمی‌شود.
@@ -326,111 +352,6 @@ def deliver(text, force_review=False, note=None, file_ids=None, st=None):
             if mid:
                 st.setdefault("pending", {})[str(mid)] = list(file_ids or [])
 
-# ---------- تحلیل پیام‌های دریافتی ----------
-# سبک‌های متنوع برای پیام‌های «کمک مالی/کالایی خیر»؛ هر بار یکی تصادفی انتخاب می‌شود تا پست‌ها شبیه هم نشوند
-OPENERS = [
-    "شروع مستقیم با خبر: نام خیر (اگر هست) و کار نیکی که انجام داده، بدون هیچ مقدمه‌ی کلیشه‌ای",
-    "شروع با تصویرسازی کوتاه و شاعرانه (مثلاً دست‌های نیکی که دوباره گشوده شد)، سپس خبر",
-    "شروع با تاریخ/روز (اگر در پیام هست) و همان‌جا خبر را بگو",
-    "شروع با نام امام رضا علیه‌السلام یا مرکز نیکوکاری و بعد خبر",
-    "شروع با یک جمله‌ی کوتاه و گرم خطاب به همراهان کانال (مثلاً «همراهان عزیز،») و بعد خبر",
-    "شروع با هدف مصرف کمک (اگر در پیام آمده) و بعد گفتن اینکه چه کسی و چقدر کمک کرده",
-    "شروع با «بسم‌الله» یا یک ذکر کوتاه و بعد خبر",
-]
-DUA_THEMES = ["برکت در روزی و زندگی", "سلامتی و آرامش خانواده", "گشایش در کار خیرین", "عاقبت‌به‌خیری",
-              "دور شدن بلا و گرفتاری", "توفیق ادامه‌ی راه نیکوکاری", "شادی دل مددجویان", "قبولی عمل و اجر دنیا و آخرت"]
-LENGTHS = ["کوتاه و صمیمی (۳ تا ۴ جمله)", "متوسط", "کمی ادبی‌تر و بلندتر"]
-
-APPEAL_SAMPLE = """🧥 فراخوان جمع‌آوری لباس
-
-با نزدیک شدن روزهای سرد، خانواده‌های تحت پوشش مرکز به لباس گرم نیاز دارند. اگر در خانه‌تان لباس سالم و تمیزی هست که دیگر به کارتان نمی‌آید، می‌تواند گرمای یک زمستان برای خانواده‌ای باشد.
-
-📍 محل تحویل: ......
-⏰ زمان: ......
-
-🌸 خدا قبول کند و هر قدمی که برای دل دیگران برمی‌دارید، گره‌ای از کار خودتان باز کند."""
-
-PHRASE = "به لطف خداوند و با همت خیر گرامی"
-
-def process_incoming_legacy(raw):
-    if random.random() < 0.3:
-        opener = f"شروع با همان جمله‌ی «{PHRASE}،» و ادامه‌ی خبر"
-    else:
-        opener = random.choice(OPENERS)
-    duas = "، ".join(random.sample(DUA_THEMES, 2))
-    length = random.choice(LENGTHS)
-    prompt = f"""تو نویسنده‌ی حرفه‌ای و ادیب پست‌های کانال «مرکز نیکوکاری و گروه جهادی امام رضا علیه‌السلام بیرجند» هستی.
-یک همکار پیام زیر را فرستاده است. اگر مربوط به نیکوکاری است آن را به یک پست زیبا و فارسی تبدیل کن؛ در غیر این صورت relevant=false بگذار.
-
-اول نوع پیام را تشخیص بده (فیلد type):
-- "donation": گزارش کمک مالی یا کالایی که یک خیر انجام داده یا واریز کرده است.
-- "appeal": فراخوان یا اطلاعیه؛ مثلاً جمع‌آوری لباس/غذا/وسایل، اعلام نیاز، دعوت به مشارکت، اطلاع‌رسانی برنامه.
-- "report": گزارش خدمات و فعالیت‌های مرکز (توزیع بسته، دیدار، کمک به مددجو) بدون اینکه خیر مشخصی کمک کرده باشد.
-
-دستور هر نوع:
-
-■ donation:
-- سبک شروع این پست: {opener}.
-- جمله‌ی «به لطف خداوند و با همت خیر گرامی» همیشگی نیست: فقط وقتی «سبک شروع» بالا آن را خواسته بیاور؛ در غیر این صورت از آن استفاده نکن و شروع تازه‌ای بنویس.
-- اگر در پیام آمده کمک به نیت شادی روح فرد درگذشته‌ای است، بندی با 🕊 بنویس و از خیرین برای او فاتحه بخواه؛ وگرنه این بند را نیاور.
-- یک دعای ادبی برای خیر و خانواده‌اش با 🌸 یا 🤲 بنویس. محورهای دعا برای این پست: {duas}. دعا را با تعبیر تازه بنویس و عبارت‌های قالبی و تکراری نیاور.
-- قدردانی کوتاه فقط اگر طبیعی بود؛ آن را هم هر بار با جمله‌ی متفاوت بنویس (یا نیاور). جمله‌ی «صمیمانه سپاسگزاریم» تکرار نشود.
-- طول پست: {length}.
-
-■ appeal:
-- این پست فراخوان است، نه گزارش کمک. هیچ قدردانی، تشکر، «با همت خیر»، «به لطف خیرین»، دعا برای خیر یا فاتحه ننویس و فرض نکن کسی کمکی کرده است.
-- با یک تیتر کوتاه و جذاب با ایموجی مناسب شروع کن، سپس توضیح روشن و گرم، سپس جزئیات (چه چیزی، کجا، چه زمانی، چطور تماس بگیرند) فقط اگر در پیام هست.
-- با یک دعوت صمیمی برای مشارکت تمام کن. می‌توانی یک جمله‌ی کوتاه دعایی مثل «خدا قبول کند» بیاوری، ولی نه تشکر.
-- نمونه‌ی ساختار (فقط برای فرم؛ جمله‌ها را کپی نکن):
-{APPEAL_SAMPLE}
-
-■ report:
-- گزارش گرم و روشن از کاری که انجام شده؛ هیچ خیر یا مبلغی را از خودت اضافه نکن.
-- قدردانی از خیرین فقط اگر در پیام به آن‌ها اشاره شده؛ وگرنه نیاور.
-- یک دعای کوتاه و تازه برای مددجویان یا مجموعه کافی است.
-
-عنوان (برای همه‌ی نوع‌ها، اجباری):
-- خط اول پست باید یک عنوان کوتاه (۲ تا ۵ کلمه) با یک ایموجی مناسب موضوع در ابتدای همان خط باشد، سپس یک خط خالی و بعد متن پست.
-- عنوان کلی و جذاب باشد و نام شخص، مبلغ یا شماره نداشته باشد (مثلاً «🧥 فراخوان جمع‌آوری لباس»، «🤲 دست‌های بخشنده»، «🌱 نیکی در سجادشهر»). هر بار عنوان و ایموجی متفاوت انتخاب کن.
-
-قوانین سخت برای همه‌ی نوع‌ها:
-- هیچ مبلغ، نام، تاریخ، آدرس، شماره تلفن یا مکانی را از خودت اضافه یا عوض نکن. فقط آنچه در پیام هست.
-- اگر در پیام کمک مالی هست و نام خیر ذکر نشده، «خیر گرامی» بنویس و چیزی نساز.
-- مبلغ را به حروف فارسی بنویس (مثلاً «پنج میلیون تومان»).
-- حدیث، آیه یا روایت از خودت نیاور.
-- املا و نگارش فارسی کاملاً درست؛ «علیه‌السلام» را به همین شکل بنویس.
-- ایموجی‌ها را متناسب با موضوع انتخاب کن و هر بار الزاماً یکسان نباشند.
-- فقط متن پست را بنویس، بدون توضیح اضافه و بدون امضای انتهایی.
-
-نمونه‌ای از پست «donation» فقط برای آشنایی با لحن و ایموجی (ساختار و جمله‌هایش را تکرار نکن):
---- نمونه ---
-🤲 دست‌های بخشنده
-
-{STYLE_SAMPLE}
---- پایان نمونه ---
-
-پیام دریافتی:
-\"\"\"{raw}\"\"\"
-
-فقط JSON بده: {{"relevant": true/false, "type": "donation|appeal|report", "post": "عنوان + متن نهایی پست"}}"""
-    def bad(r):     # بررسی خودکار تخلف از قوانین؛ در صورت تخلف یک بار دوباره تلاش می‌شود
-        p = r.get("post", "").strip()
-        first = p.split("\n")[0].strip()
-        if not first or len(first.split()) > 8 or not any(ord(c) >= 0x2600 for c in first):
-            return "خط اول پست عنوان کوتاه (حداکثر ۵ کلمه) همراه ایموجی نبود."
-        if r.get("type") == "appeal" and any(w in p for w in ("سپاس", "تشکر", "قدردان", "همت خیر", "فاتحه")):
-            return "این پیام فراخوان است و نباید تشکر، قدردانی، فاتحه یا اشاره به همت خیرین داشته باشد."
-        return None
-    res = ai(prompt, js=True, temperature=0.9)
-    if not res.get("relevant"):
-        return None
-    why = bad(res)
-    if why:
-        res2 = ai(prompt + f"\n\nتذکر: در تلاش قبلی {why} پست را دوباره و درست بنویس.", js=True, temperature=0.9)
-        if res2.get("relevant") and not bad(res2):
-            res = res2
-    return res["post"].strip() + "\n\n" + FOOTER
-
 # ---------- الگوهای آماده‌ی مرکز (templates.json) ----------
 CARD = "۶۰۳۷۹۹۷۹۵۰۱۲۹۸۲۶"     # شماره کارت مرکز؛ ارقام بدون فاصله و بدون هیچ نویسه‌ی دیگر
 USSD = "*۸۸۷۷*۴۵۵۹#"          # کد دستوری: ستاره، ۸۸۷۷، ستاره، ۴۵۵۹، مربع (#)
@@ -448,25 +369,81 @@ def load_templates():
     return _tpl_data().get("templates", [])
 
 def tpl_text(t):
-    """متن الگو برای مدل (بدون بخش اطلاعات پرداخت)."""
     parts = [t["title"], t["body"], t["dua"]] + ([t["thanks"]] if t.get("thanks") else [])
     return "\n\n".join(parts)
 
+SCEN_LABEL = {"received": "دریافت کمک از خیر", "done": "گزارش کار انجام‌شده", "appeal": "درخواست کمک / فراخوان"}
+RECEIVED_TOPICS = {"کمک مالی", "فاتحه برای درگذشتگان"}
+
+def scenario_of(t):
+    if t.get("scenario") in SCEN_LABEL:
+        return t["scenario"]
+    if t["kind"] == "appeal":
+        return "appeal"
+    return "received" if t["topic"] in RECEIVED_TOPICS else "done"
+
+# ---------- ابزارهای متن ----------
 _DIG = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
 def _nums(x):
     return set(re.findall(r"\d+", x.translate(_DIG)))
-def _small_nums(x):
-    return {n for n in _nums(x) if len(n) <= 2}
+
+def _nz(x):
+    x = x.replace("\u200c", "").replace("ي", "ی").replace("ك", "ک")
+    return re.sub("[\u064B-\u065F\u0670]", "", x)          # حرکات (مثل ٔ در «بستهٔ») حذف می‌شود
 
 def _title_bad(p):
     first = p.strip().split("\n")[0].strip()
     return (not first) or len(first.split()) > 8 or not any(ord(c) >= 0x2600 for c in first)
 
 def _strip_payment_lines(p):
-    """اگر مدل خودش شماره بلند (کارت/حساب/تلفن) نوشته بود حذف شود؛ اطلاعات پرداخت را فقط برنامه به‌صورت ثابت اضافه می‌کند."""
+    """شماره بلند (کارت/حساب/تلفن) در متنِ مدل حذف می‌شود؛ اطلاعات پرداخت را فقط برنامه به‌صورت ثابت می‌افزاید."""
     return "\n".join(l for l in p.split("\n") if not re.search(r"\d{9,}", l.translate(_DIG)) and "*۸۸۷۷*" not in l)
 
-# ----- مناسبت‌ها: الگوی دارای کلمه‌ی مناسبتی فقط وقتی استفاده می‌شود که همان مناسبت در پیام باشد -----
+# --- عدد به حروف فارسی (۵۰۰ → پانصد) ---
+_ONES = ["", "یک", "دو", "سه", "چهار", "پنج", "شش", "هفت", "هشت", "نه", "ده", "یازده", "دوازده", "سیزده", "چهارده",
+         "پانزده", "شانزده", "هفده", "هجده", "نوزده"]
+_TENS = ["", "", "بیست", "سی", "چهل", "پنجاه", "شصت", "هفتاد", "هشتاد", "نود"]
+_HUND = ["", "صد", "دویست", "سیصد", "چهارصد", "پانصد", "ششصد", "هفتصد", "هشتصد", "نهصد"]
+
+def _below_1000(n):
+    parts = []
+    h, r = divmod(n, 100)
+    if h:
+        parts.append(_HUND[h])
+    if r:
+        if r < 20:
+            parts.append(_ONES[r])
+        else:
+            t, o = divmod(r, 10)
+            parts.append(_TENS[t])
+            if o:
+                parts.append(_ONES[o])
+    return " و ".join(parts)
+
+def fa_words(n):
+    if n == 0:
+        return "صفر"
+    if n >= 10 ** 12:
+        return str(n)
+    parts = []
+    for v, name in ((10 ** 9, "میلیارد"), (10 ** 6, "میلیون"), (10 ** 3, "هزار")):
+        q, n = divmod(n, v)
+        if q:
+            parts.append(name if (q == 1 and v == 1000) else _below_1000(q) + " " + name)
+    if n:
+        parts.append(_below_1000(n))
+    return " و ".join(parts)
+
+def digits_to_words(text):
+    """هر عدد در متن به حروف فارسی تبدیل می‌شود (۵۰۰ هزار → پانصد هزار؛ ۲٫۵ → دو و نیم)."""
+    t = text.translate(_DIG)
+    t = re.sub(r"(\d+)[.٫]5(?!\d)", lambda m: fa_words(int(m.group(1))) + " و نیم" if int(m.group(1)) else "نیم", t)
+    def rep(m):
+        s = re.sub(r"[,٬،]", "", m.group(0))
+        return fa_words(int(s)) if s.isdigit() and len(s) < 13 else m.group(0)
+    return re.sub(r"\d[\d,٬،]*", rep, t)
+
+# ----- مناسبت‌ها: الگوی مناسبتی فقط وقتی استفاده می‌شود که همان مناسبت در پیام باشد -----
 OCCASIONS = {
     "رمضان": ["رمضان", "افطار", "سحری", "ماه مبارک"],
     "قربانی": ["قربان", "اضحی", "ذبح"],
@@ -481,9 +458,7 @@ OCCASIONS = {
     "زمستان": ["سرما", "زمستان", "یخبندان", "یخ‌بندان"],
     "تابستان": ["تابستان"],
 }
-def _nz(x):
-    return x.replace("\u200c", "").replace("ي", "ی").replace("ك", "ک")
-_KW_EXCEPT = {"سرما": "(?!یه)", "فرش": "(?!ت)"}   # «سرمایه»، «فرشته» و مانند آن‌ها مناسبت/کالا نیستند
+_KW_EXCEPT = {"سرما": "(?!یه)", "فرش": "(?!ت)"}   # «سرمایه»، «فرشته» مناسبت/کالا نیستند
 def _kw(w):
     return "(?<![\u0600-\u06FF])" + re.escape(_nz(w)) + _KW_EXCEPT.get(w, "")
 _OCC_RE = {k: re.compile("|".join(_kw(w) for w in ws)) for k, ws in OCCASIONS.items()}
@@ -491,11 +466,18 @@ def occasions_in(text):
     t = _nz(text)
     return {k for k, rx in _OCC_RE.items() if rx.search(t)}
 
-# ----- فاتحه: جمله‌ی ثابت؛ فقط «برای چه کسی» را مدل از روی پیام تنظیم می‌کند -----
+_OCC_PHRASE = {"فاطمیه": "ایام فاطمیه", "محرم": "ایام محرم", "رمضان": "ماه رمضان", "قربانی": "عید قربان", "غدیر": "عید غدیر"}
+def occasion_phrase(raw):
+    for k in OCCASIONS:
+        if k in occasions_in(raw):
+            return _OCC_PHRASE.get(k, k)
+    return None
+
+# ----- فاتحه: جمله‌ی ثابت؛ فقط «برای چه کسی» از روی پیام ساخته می‌شود -----
 FATEHA_TMPL = "🕊 از همراهان و مخاطبان گرامی کانال تقاضا داریم برای شادی روح {who}، فاتحه‌ای به همراه سه مرتبه سوره مبارکه حمد و یک صلوات قرائت فرمایند."
+_RELATIONS = {"پدر", "مادر", "همسر", "فرزند", "پسر", "دختر", "برادر", "خواهر", "پدربزرگ", "مادربزرگ", "عمو", "دایی", "عمه", "خاله", "نوه"}
 
 def strip_fateha(p):
-    """هر جمله‌ی فاتحه که مدل خودش نوشته حذف می‌شود؛ جمله‌ی استاندارد را برنامه می‌افزاید."""
     out = []
     for para in p.split("\n\n"):
         sents = re.split(r"(?<=[.؟!])\s+", para)
@@ -513,20 +495,18 @@ def insert_fateha(p, who):
     paras.insert(idx, FATEHA_TMPL.format(who=who))
     return "\n\n".join(paras)
 
-# ----- سناریوی پیام: «دریافت کمک از خیر» / «گزارش کار انجام‌شده» / «درخواست کمک» -----
-RECEIVED_TOPICS = {"کمک مالی", "فاتحه برای درگذشتگان"}   # الگوهای «یک خیر کمک کرد»؛ بقیه‌ی تشکرها گزارش کارِ انجام‌شده‌اند
-SCEN_LABEL = {"received": "دریافت کمک از خیر (پول یا کالا رسیده است)",
-              "done": "گزارش کاری که انجام شده (توزیع، برگزاری، تعمیر ...)",
-              "appeal": "درخواست کمک / فراخوان"}
+def memorial_who(mem):
+    """از {relation, female, name} عبارت «پدر مرحوم خیر گرامی» می‌سازد؛ اگر معتبر نبود None."""
+    if not isinstance(mem, dict):
+        return None
+    rel = str(mem.get("relation") or "").strip()
+    if rel not in _RELATIONS:
+        return None
+    mr = "مرحومه" if mem.get("female") else "مرحوم"
+    name = str(mem.get("name") or "").strip()
+    return f"{mr} {name}، {rel} خیر گرامی" if name else f"{rel} {mr} خیر گرامی"
 
-def scenario_of(t):
-    if t.get("scenario") in SCEN_LABEL:               # برچسب وضعیت در خود templates.json
-        return t["scenario"]
-    if t["kind"] == "appeal":
-        return "appeal"
-    return "received" if t["topic"] in RECEIVED_TOPICS else "done"
-
-# ----- بازبینی خودکار ادعاهای بی‌پشتوانه (بدون هیچ تماس اضافه) -----
+# ----- بازبینی ادعاهای بی‌پشتوانه در متن‌هایی که مدل می‌نویسد (بدون تماس اضافه) -----
 _DONE_ROOTS = ["توزیع", "برگزار", "تحویل", "تعمیر", "بازسازی", "اعزام", "بازدید", "پخته", "پخت"]
 _ITEMS = ["برنج", "روغن", "قند", "چای", "ماکارونی", "حبوبات", "گوشت", "مرغ", "نان", "لباس", "کفش", "پتو", "بخاری",
           "کتاب", "دفتر", "لوازم تحریر", "کیف", "جهیزیه", "یخچال", "ویلچر", "پوشک", "شیرخشک", "دارو", "اسباب‌بازی",
@@ -537,205 +517,309 @@ _DONE_RX, _ITEM_RX = _rx(_DONE_ROOTS), _rx(_ITEMS)
 def _hits(rx, text):
     return {m.group(0) for m in rx.finditer(_nz(text))}
 
-def occasion_words(text):
-    """کلمه‌ی مناسبتی که در پیام آمده (برای یادآوری به مدل)."""
-    t = _nz(text)
-    out = []
-    for k, ws in OCCASIONS.items():
-        for w in ws:
-            if re.search(_kw(w), t):
-                out.append(w)
-                break
-    return out
+# ----- انتخاب الگو (در خود برنامه، بدون مدل) -----
+_STOP = {"اهدای", "اهدا", "کمک", "به", "برای", "از", "و", "در", "با", "جمع", "آوری", "جمعآوری", "هزینه", "مددجویان",
+         "نیازمند", "نیازمندان", "مرکز", "یک", "این", "آن", "که", "را", "تهیه", "خرید", "خانواده", "تحت", "پوشش", "عزیز",
+         "مردم", "شهر", "وسایل", "لوازم"}
+def _stem(w):
+    for suf in ("های", "ها", "ان", "ات", "ی", "ه"):
+        if len(w) > 4 and w.endswith(suf):
+            return w[:-len(suf)]
+    return w
+def _words(s):
+    return [_stem(w) for w in re.findall(r"[\u0600-\u06FF]+", _nz(s)) if len(w) >= 2]
+_STOPS = {_stem(_nz(w)) for w in _STOP}
+def _wmatch(a, b):
+    return a == b or (min(len(a), len(b)) >= 4 and abs(len(a) - len(b)) <= 3 and (a.startswith(b) or b.startswith(a)))
 
-def parse_out(t):
-    """خروجی مدل: بخش‌های ### FACTS / ### DROPPED / ### POST."""
-    m = re.search(r"^[#*\s]*POST[\s:*#]*$", t, re.M | re.I) or re.search(r"###\s*POST[ \t:]*", t, re.I)
-    if m:
-        post = t[m.end():]
-    else:                                          # سرتیتر POST نبود: سرتیترها و بخش‌های FACTS/DROPPED را کنار بگذار
-        post = re.sub(r"###\s*FACTS.*?(?=###\s*DROPPED|\Z)", "", t, flags=re.S | re.I)
-        post = re.sub(r"###\s*DROPPED.*?(\n\s*\n|\Z)", "", post, flags=re.S | re.I)
-        post = "\n".join(l for l in post.split("\n") if not l.strip().startswith("###"))
-    post = post.strip().strip("`").strip()
-    post = re.sub(r"^(<<<|\"\"\")\s*|\s*(>>>|\"\"\")$", "", post).strip()
-    d = re.search(r"###\s*DROPPED\s*\n(.*?)(?=###\s*POST|\Z)", t, re.S | re.I)
-    dropped = d.group(1).strip() if d else ""
-    return post, dropped
+def usable_templates(raw):
+    """الگوهای مناسبتی که مناسبتشان در پیام نیست از فهرست حذف می‌شوند."""
+    occ = occasions_in(raw)
+    if occ & {"فاطمیه", "محرم"}:
+        occ = occ | {"شهادت"}
+    by_topic = {}
+    for t in load_templates():
+        by_topic.setdefault((t["topic"], scenario_of(t)), []).append(t)
+    out = []
+    for k, vs in by_topic.items():
+        if occasions_in(k[0]) - occ:
+            continue
+        ok = [v for v in vs if occasions_in(v["title"] + " " + v["body"]) <= occ]
+        if not ok:
+            ok = [min(vs, key=lambda v: len(occasions_in(v["title"] + " " + v["body"]) - occ))]
+        out += ok
+    return out, occ
+
+def pick_template(scen, T, query):
+    """بهترین موضوع (بر اساس کلمه‌های مشترک) و یک نسخه‌ی تصادفی از آن؛ اگر موضوعی نخورد None."""
+    qw = set(_words(query))
+    groups = {}
+    for t in T:
+        if scenario_of(t) == scen:
+            groups.setdefault(t["topic"], []).append(t)
+    best, bs = [], 0.0
+    for topic, vs in groups.items():
+        tw = [w for w in _words(topic) if w not in _STOPS]
+        if not tw:
+            continue
+        hit = sum(1 for w in tw if any(_wmatch(w, x) for x in qw))
+        sc = hit + hit / len(tw) if hit and hit / len(tw) >= 0.5 else 0      # حداقل نیمی از کلمه‌های موضوع باید در پیام باشد
+        if sc > bs + 1e-9:
+            best, bs = [vs], sc
+        elif sc and abs(sc - bs) < 1e-9:
+            best.append(vs)
+    return random.choice(random.choice(best)) if best else None
+
+def fallback_template(scen, T, topic):
+    c = [t for t in T if scenario_of(t) == scen and t["topic"] == topic]
+    return random.choice(c) if c else None
+
+# ----- استخراج اطلاعات پیام (تنها کارِ مدل در پیام‌های «دریافت کمک») -----
+EXTRACT_PROMPT = """پیام زیر را برای ادمین کانال یک مرکز نیکوکاری بررسی کن و فقط یک JSON بده. هر مقدار را عیناً از پیام کپی کن؛ چیزی از خودت اضافه نکن؛ اگر در پیام نیست null بگذار.
+{
+ "relevant": true یا false,   // آیا پیام درباره‌ی نیکوکاری و کار مرکز است
+ "scenario": "received" یا "done" یا "appeal",
+ "topic": "موضوع در ۱ تا ۳ کلمه، مثل: بسته معیشتی، نان، لباس، جهیزیه، کمک مالی",
+ "donor": "نام یا توصیف خیر مثل پیام (مثلاً: آقای احمدی، سید بزرگوار) یا null",
+ "anonymous": true یا false,   // خیر گمنام است؟
+ "place": "محل یا منطقه‌ی خیر مثل پیام (مثلاً: منطقه سجادشهر) یا null",
+ "gift": "آنچه داده یا واریز شده مثل پیام (مثلاً: ۵۰۰ هزار تومان، ۱۰ بسته نان) یا null",
+ "purpose": "هدف کمک مثل پیام (مثلاً: تهیه بسته معیشتی) یا null",
+ "date": "روز یا تاریخ مثل پیام یا null",
+ "occasion": "مناسبت مثل پیام (مثلاً: ایام فاطمیه) یا null",
+ "memorial": null یا {"relation": "پدر یا مادر یا همسر یا فرزند یا برادر یا ...", "female": true یا false, "name": "نام درگذشته اگر در پیام هست، وگرنه null"}
+}
+تعریف scenario:
+- received: کسی پول یا کالا داده یا واریز کرده و فقط «دریافت کمک» اعلام می‌شود (حتی اگر هدفش تهیه‌ی چیزی باشد).
+- done: پیام می‌گوید کاری انجام یا توزیع یا برگزار شده است.
+- appeal: فراخوان یا درخواست کمک است.
+memorial فقط وقتی پر شود که پیام برای فرد درگذشته‌ای شادی روح یا فاتحه می‌خواهد.
+
+پیام:
+\"\"\"@@MSG@@\"\"\""""
+
+_OK_EXTRA = {"مبلغ", "مقدار", "به", "برای", "از", "را", "و", "در", "یک", "ایام"}
+def _c(s):
+    return re.sub(r"\s+", "", _nz(s)).translate(_DIG)
+
+def _supported(field, raw):
+    """فیلد استخراج‌شده فقط وقتی پذیرفته می‌شود که واقعاً در پیام باشد (جلوگیری از ساختن اطلاعات)."""
+    if not isinstance(field, str) or not field.strip() or field.strip().lower() in ("null", "none"):
+        return None
+    f = field.strip()
+    if _nums(f) - _nums(raw):
+        return None
+    if _c(f) in _c(raw):
+        return f
+    rw = set(_words(raw))
+    ws = [w for w in _words(f) if w not in _OK_EXTRA]
+    return f if ws and all(any(_wmatch(w, x) for x in rw) for w in ws) else None
+
+def extract(raw):
+    j = ai(EXTRACT_PROMPT.replace("@@MSG@@", raw), js=True, temperature=0.1, effort="low", max_tokens=700)
+    f = {"relevant": bool(j.get("relevant")),
+         "scenario": j.get("scenario") if j.get("scenario") in SCEN_LABEL else "received",
+         "topic": str(j.get("topic") or "")[:60],
+         "anonymous": bool(j.get("anonymous"))}
+    for k in ("donor", "place", "gift", "purpose", "date", "occasion"):
+        f[k] = _supported(j.get(k), raw)
+    mem = j.get("memorial")
+    if isinstance(mem, dict):
+        nm = _supported(mem.get("name"), raw)
+        f["memorial"] = {"relation": str(mem.get("relation") or "").strip(), "female": bool(mem.get("female")), "name": nm}
+    else:
+        f["memorial"] = None
+    if not f["gift"]:                                  # مبلغ را در صورت نیاز با الگوی ثابت از خود پیام بردار
+        m = re.search(r"[\d۰-۹][\d۰-۹,٬.]*\s*(?:هزار|میلیون|میلیارد)?\s*(?:تومان|ریال)", raw)
+        f["gift"] = m.group(0).strip() if m else None
+    if not f["occasion"]:
+        f["occasion"] = occasion_phrase(raw)
+    return f
+
+# ----- ساخت جمله‌ی خبر برای «دریافت کمک»: کاملاً قالب ثابت، بدون مدل -----
+def news_sentence(f, raw):
+    anon = f["anonymous"] and not f["donor"]
+    D = f["donor"] or (random.choice(["خیری گمنام", "خیری بی‌نام و نشان"]) if anon else random.choice(["خیری بزرگوار", "خیری نیک‌اندیش"]))
+    if f["place"]:
+        D += " از " + f["place"]
+    g = f["gift"]
+    if g:
+        g = digits_to_words(g)
+        if re.search(r"تومان|ریال", g) and not g.startswith("مبلغ"):
+            g = "مبلغ " + g
+    else:
+        g = "کمکی"
+    P = ("برای " + digits_to_words(f["purpose"])) if f["purpose"] else ""
+    O = ("به مناسبت " + f["occasion"]) if f["occasion"] else ""
+    T = ("در " + digits_to_words(f["date"])) if f["date"] else ""
+    money = bool(re.search(r"تومان|ریال", g))
+    V = "واریز کرد" if ("واریز" in raw and money) else random.choice(["اهدا کرد", "تقدیم کرد"] if not money else ["اهدا کرد", "تقدیم کرد", "واریز کرد"])
+    dest = "به مرکز نیکوکاری امام رضا علیه‌السلام"
+    obj = f"{g} را"
+    orders = [
+        [O + "،" if O else "", D, T, obj, P, dest, V],
+        [D, O, T, obj, P, dest, V],
+        [T + "،" if T else "", D, O, obj, P, dest, V],
+    ]
+    s = " ".join(x for x in random.choice(orders) if x).replace(" ،", "،")
+    return re.sub(r"\s+", " ", s).strip() + "."
+
+def reflection(body):
+    """بند اصلی الگو بدون جمله‌ی اولِ آن (جمله‌ی اول خبر است و از روی پیام ساخته می‌شود)."""
+    sents = re.split(r"(?<=[.؟!])\s+", body.strip())
+    return " ".join(sents[1:]).strip()
+
+# ----- نوشتن بند اصلی با مدل (فقط برای «گزارش کار» و «درخواست») با پرامپت کوتاه -----
+RULES = """قوانین:
+۱. فقط اطلاعاتی را بنویس که در «پیام جدید» هست. هر ادعا یا جزئیات الگو که در پیام نیست (اقلام، تعداد، محل، زمان، مناسبت، توزیع‌شدن) حذف یا کلی شود.
+۲. لحن ادبی و طول مثل الگو. نام، مبلغ، تاریخ و مکان را دقیقاً مثل پیام بیاور و عددها را به حروف بنویس.
+۳. اشاره به مناسبت یا فصل (رمضان، نوروز، محرم، سرما و ...) که در پیام نیست ننویس.
+۴. درباره‌ی فاتحه، شماره حساب، کارت، تلفن و آدرس چیزی ننویس."""
+
+def adapt_body(t, raw, extra=""):
+    p = f"""بند اصلی الگوی زیر را برای «پیام جدید» بازنویسی کن. فقط همان یک بند را بنویس (بدون عنوان، دعا و امضا).
+{RULES}
+
+--- بند الگو ---
+{t['body']}
+
+--- پیام جدید ---
+{raw}{extra}"""
+    return ai(p, temperature=0.3, effort="low", max_tokens=1200)
+
+def write_new(examples, scen, raw, extra=""):
+    ex = "\n\n=====\n\n".join(tpl_text(t) for t in examples)
+    thanks = "؛ " if scen != "appeal" else ""
+    p = f"""یک پست تازه برای کانال مرکز نیکوکاری بنویس؛ سبک و لحن ادبی نمونه‌ها را داشته باش ولی جمله‌هایشان را کپی نکن.
+خروجی: سه بند جدا با یک خط خالی: (۱) عنوان کوتاه ۲ تا ۵ کلمه با ایموجی (۲) بند اصلی (۳) بند دعا که با 🌹 شروع و با 🤲 تمام شود.
+{RULES}
+
+--- نمونه‌ها ---
+{ex}
+
+--- پیام جدید ---
+{raw}{extra}"""
+    return ai(p, temperature=0.6, effort="low", max_tokens=1800)
+
+def _problems(text, raw, occ_msg, occ_req):
+    pr = []
+    if _nums(text) - _nums(raw):
+        pr.append("عددهای " + "، ".join(sorted(_nums(text) - _nums(raw))) + " در پیام نبود")
+    if occasions_in(text) - occ_msg:
+        pr.append("اشاره‌ی مناسبتی (" + "، ".join(sorted(occasions_in(text) - occ_msg)) + ") در پیام نبود")
+    if [o for o in occ_req if o not in occasions_in(text)]:
+        pr.append("مناسبتی که در پیام آمده در متن نیامده")
+    c = _hits(_DONE_RX, text) - _hits(_DONE_RX, raw)
+    if c:
+        pr.append("ادعای انجام کار (" + "، ".join(sorted(c)) + ") در پیام نبود")
+    i = _hits(_ITEM_RX, text) - _hits(_ITEM_RX, raw)
+    if i:
+        pr.append("اقلام (" + "، ".join(sorted(i)) + ") در پیام نبود")
+    return pr
+
+def facts_line(f):
+    parts = []
+    for k, lab in (("donor", "خیر"), ("place", "محل"), ("gift", "کمک"), ("purpose", "هدف"), ("date", "زمان"), ("occasion", "مناسبت")):
+        if f.get(k):
+            parts.append(f"{lab}: {f[k]}")
+    if f.get("anonymous"):
+        parts.append("خیر گمنام")
+    if f.get("memorial"):
+        parts.append("فاتحه: " + (memorial_who(f["memorial"]) or "؟"))
+    return " | ".join(parts) or "—"
 
 def process_incoming(raw):
     """خروجی: None (نامرتبط) یا (متن پست، (هشدار یا None، توضیح منبع))."""
-    T0 = load_templates()
-    if not T0:
-        post = process_incoming_legacy(raw)
-        return (post, None) if post else None
-    occ_req = occasions_in(raw)                       # مناسبت‌هایی که پیام گفته و باید در پست بیایند
-    occ_msg = set(occ_req)
-    if occ_req & {"فاطمیه", "محرم"}:                   # این مناسبت‌ها «ایام شهادت معصومین» را هم مجاز می‌کنند
-        occ_msg.add("شهادت")
-    by_topic = {}
-    for t in T0:
-        by_topic.setdefault((t["topic"], scenario_of(t)), []).append(t)
-    T = []
-    for k, vs in by_topic.items():
-        if occasions_in(k[0]) - occ_msg:              # خودِ موضوع مناسبتی است و مناسبتش در پیام نیست
-            continue
-        ok = [v for v in vs if occasions_in(v["title"] + " " + v["body"]) <= occ_msg]
-        if not ok:                                    # همه‌ی نسخه‌ها اشاره‌ای مناسبتی دارند: کم‌مناسبت‌ترین نسخه می‌ماند
-            ok = [min(vs, key=lambda v: len(occasions_in(v["title"] + " " + v["body"]) - occ_msg))]
-        T += ok
-    T = T or list(T0)
-    groups = {}
-    for t in T:
-        groups.setdefault((t["topic"], scenario_of(t)), []).append(t)
-    keys = list(groups)
-    catalog = "\n".join(f"{n}. {k[0]} — {SCEN_LABEL[k[1]]}" for n, k in enumerate(keys, 1))
-    res = ai(f"""تو دستیار ادمین کانال «مرکز نیکوکاری و گروه جهادی امام رضا علیه‌السلام بیرجند» هستی. یک همکار پیام زیر را فرستاده است.
-موضوع‌های آماده‌ی مرکز (شماره. موضوع — وضعیت):
-{catalog}
-
-پیام دریافتی:
-\"\"\"{raw}\"\"\"
-
-فقط JSON بده: {{"relevant": true/false, "scenario": "received یا done یا appeal", "match": شماره‌ی موضوع یا null, "similar": [حداکثر ۳ شماره‌ی موضوع نزدیک‌تر], "memorial": null یا رشته}}
-قواعد:
-- relevant: آیا پیام درباره‌ی نیکوکاری و کار مرکز است.
-- scenario (وضعیت پیام را با دقت تشخیص بده):
-  • "received": کسی (خیر مشخص یا گمنام) پول یا کالایی داده یا واریز کرده و فقط «دریافت کمک» اعلام می‌شود؛ حتی اگر هدفش مثلاً تهیه‌ی بسته‌ی معیشتی باشد (واریز برای تهیه ≠ توزیع انجام‌شده).
-  • "done": پیام می‌گوید کاری انجام یا توزیع یا برگزار شده است.
-  • "appeal": فراخوان یا درخواست کمک است.
-- match: شماره‌ی موضوعی که هم موضوع و هم «وضعیت»‌اش با پیام یکی است. اگر پیام «received» است و موضوع اختصاصی نیست، موضوع «کمک مالی» (received) را انتخاب کن. در غیر این صورت null.
-- similar: موضوع‌های هم‌وضعیت که به پیام نزدیک‌ترند.
-- memorial: اگر پیام می‌گوید کمک به نیت شادی روح فرد درگذشته‌ای است یا فاتحه خواسته، یک عبارت کوتاه فارسی بنویس که جای خالی جمله‌ی «برای شادی روح ____، فاتحه‌ای ... قرائت فرمایند» را پر کند و فقط از اطلاعات پیام بسازد؛ در غیر این صورت null.
-  نمونه‌ها: «پدر مرحوم خیر گرامی»، «مادر مرحومه‌ی خیر گرامی»، «همسر مرحوم خیر گرامی»، «مرحوم آقای محمد احمدی، پدر خیر گرامی» (نام فقط اگر در پیام آمده). اگر نام خیر در پیام آمده می‌توانی به‌جای «خیر گرامی» بنویسی «آقای ...». نسبت و جنسیت (مرحوم/مرحومه) را دقیقاً از پیام بگیر.""", js=True, temperature=0.1, effort="low", max_tokens=900)
-    if not res.get("relevant"):
+    if not load_templates():
+        raise RuntimeError("فایل templates.json پیدا نشد.")
+    f = extract(raw)
+    if not f["relevant"]:
         return None
-    scen = res.get("scenario") if res.get("scenario") in SCEN_LABEL else ("appeal" if res.get("kind") == "appeal" else "received")
-    kind = "appeal" if scen == "appeal" else "thanks"
-    who = res.get("memorial")
-    who = who.strip() if isinstance(who, str) and who.strip().lower() not in ("", "null", "none") and len(who.strip()) <= 90 else None
-
-    def key_of(v):
-        try:
-            return keys[int(v) - 1]
-        except Exception:
-            return None
-    mk = key_of(res.get("match")) if res.get("match") is not None else None
-    match = random.choice(groups[mk]) if mk and mk[1] == scen else None   # چند نسخه برای یک موضوع: یکی تصادفی
-    base_nums = _nums(raw)
-    occ_hint = ""
-    if occ_req:
-        occ_hint = "\nپیام به مناسبت «" + "»، «".join(occasion_words(raw)) + "» اشاره دارد؛ حتماً آن را در عنوان یا بند اصلی بیاور (با همان تعبیر پیام)."
-    memo_hint = f"\nدر پیام برای «{who}» فاتحه خواسته شده است." if who else ""
-
-    COMMON = f"""قانون اصلی (از همه‌ی قوانین مهم‌تر):
-«پیام جدید» تنها منبع حقیقت است. هر ادعای واقعی در پست (چه کسی، چه چیزی، چقدر، کجا، کی، توزیع یا برگزار شده یا نه، چه اقلامی، چند خانواده، چند خیر) باید در پیام جدید باشد. نمونه‌ها فقط برای «سبک، ساختار و لحن» هستند؛ واقعیت‌هایشان (مثلاً «بسته‌ها توزیع شد»، «شامل برنج و روغن»، «بین خانواده‌ها»، نام ماه یا مناسبت، جمع بودن خیرین) به پیام جدید ربطی ندارند مگر پیام جدید همان را بگوید.
-وضعیت پیام جدید: {SCEN_LABEL[scen]}. پست باید دقیقاً همین وضعیت را بگوید؛ مثلاً اگر وضعیت «دریافت کمک» است، ننویس که چیزی توزیع یا برگزار شده است.
-مثال ایراد رایج: پیام «واریز ۵۰۰ هزار تومان از طرف خیر گمنام جهت تهیه بسته معیشتی».
- ✗ نادرست: «بسته‌های معیشتی شامل برنج و روغن بین خانواده‌ها توزیع شد.» (توزیع و اقلام در پیام نیست)
- ✓ درست: «خیری گمنام مبلغ پانصد هزار تومان را برای تهیه‌ی بسته‌ی معیشتی به مرکز اهدا کرد.»
-تعداد خیر را مثل پیام بنویس (یک نفر یا گمنام: «خیری»؛ چند نفر یا نامعلوم: «خیرین»). مبلغ را به حروف فارسی بنویس. هیچ مبلغ، نام، تاریخ، مکان یا شماره‌ای از خودت اضافه نکن.
-اشاره به مناسبت یا زمان خاص (رمضان، قربانی، محرم، نوروز، یلدا، سرما و زمستان و مانند آن) که در پیام جدید نیست را ننویس.{occ_hint}
-درباره‌ی فاطمه و فاتحه: هیچ جمله‌ای درباره‌ی «خواندن فاتحه» ننویس؛ برنامه جمله‌ی استاندارد را می‌افزاید (در بند دعا می‌توانی برای آمرزش درگذشته دعا کنی).{memo_hint}
-شماره حساب، شماره کارت، کد دستوری، تلفن و آدرس را ننویس؛ برنامه خودش اضافه می‌کند. حدیث و آیه از خودت نیاور.
-
-شکل خروجی (دقیقاً با همین سرتیترها):
-### FACTS
-(هر اطلاعاتی از پیام جدید که در پست می‌آورم؛ هر مورد یک خط)
-### DROPPED
-(جمله‌ها یا ادعاهای نمونه که چون در پیام جدید تأیید نشدند حذف یا عمومی کردم؛ اگر نبود بنویس: ندارد)
-### POST
-(فقط متن نهایی پست؛ بدون امضای انتهایی. بین بندها یک خط خالی)"""
-
-    def write(extra=""):
-        if match:                                  # پیام مشابه الگو: متن الگو، با جایگزینی اطلاعات پیام
-            allowed = base_nums | _small_nums(tpl_text(match))
-            prompt = f"""الگوی زیر برای موضوع «{match['topic']}» نوشته شده است. آن را برای «پیام جدید» آماده کن.
-هدف: ساختار و عبارت‌های ادبی الگو تا جای ممکن دست‌نخورده بماند؛ فقط اطلاعات پیام جدید در آن بنشیند و هر ادعای بی‌پشتوانه حذف شود.
-{COMMON}
-ساختار پست: عنوان کوتاه (۲ تا ۵ کلمه) با ایموجی؛ بند اصلی؛ بند دعا{'؛ جمله‌ی قدردانی پایانی مثل الگو' if match.get('thanks') else ' (بدون جمله‌ی قدردانی)'}. اگر در الگو «.....» هست از پیام پر کن یا بدون آن بازنویسی کن. هر عدد الگو که در پیام جدید نیست حذف شود.
-
---- الگو ---
-{tpl_text(match)}
---- پایان الگو ---
-
-پیام جدید:
-\"\"\"{raw}\"\"\"{extra}"""
-            return ai(prompt, temperature=0.3, effort="medium", max_tokens=3000), allowed
-        # پیام متفاوت از الگوها: نوشتن پست تازه با الگوگیری از نمونه‌های نزدیک (هم‌وضعیت)
-        sims = []
-        for v in (res.get("similar") or []):
-            k = key_of(v)
-            if k and k[1] == scen and k not in sims:
-                sims.append(k)
-        sims = sims[:3]
-        pool = [k for k in keys if k[1] == scen and k not in sims]
-        sims += random.sample(pool, min(3 - len(sims), len(pool)))
-        ex = [random.choice(groups[k]) for k in sims]
-        examples = "\n\n=====\n\n".join(f"[نمونه — {t['topic']}]\n{tpl_text(t)}" for t in ex)
-        allowed = base_nums | _small_nums(examples)
-        prompt = f"""یک پست تازه برای کانال مرکز نیکوکاری بنویس. نمونه‌های زیر را خود مرکز نوشته است؛ سبک، ساختار، لحن و کیفیت ادبی پست تو باید دقیقاً مثل آن‌ها باشد، ولی جمله‌های آن‌ها را کپی نکن.
-{COMMON}
-ساختار پست: عنوان کوتاه (۲ تا ۵ کلمه) با ایموجی مناسب؛ بند اصلی با طول و لحن مشابه نمونه‌ها؛ بند دعا که با ایموجی شروع و با 🤲 تمام می‌شود{'؛ و جمله‌ی قدردانی پایانی مثل نمونه‌ها' if kind == 'thanks' else ' (بدون جمله‌ی قدردانی)'}. در بند دعا «به حرمتِ ...» را با موضوع متناسب انتخاب کن.
-
-{examples}
-
-پیام جدید:
-\"\"\"{raw}\"\"\"{extra}"""
-        return ai(prompt, temperature=0.7, effort="medium", max_tokens=3000), allowed
-
-    def clean_post(p):
-        return strip_fateha(_strip_payment_lines(p.strip()))
-
-    def find_problems(p, allowed):
-        pr = []
-        if _title_bad(p):
-            pr.append("خط اول پست باید عنوان کوتاه (حداکثر ۵ کلمه) همراه ایموجی باشد.")
-        if _nums(p) - allowed:
-            pr.append("عددهای " + "، ".join(sorted(_nums(p) - allowed)) + " در پیام نبود؛ حذف شوند.")
-        if occasions_in(p) - occ_msg:
-            pr.append("اشاره‌ی مناسبتی (" + "، ".join(sorted(occasions_in(p) - occ_msg)) + ") در پیام نبود؛ حذف شود.")
-        if [o for o in occ_req if o not in occasions_in(p)]:
-            pr.append("مناسبتی که در پیام آمده (" + "، ".join(occasion_words(raw)) + ") در پست نیامده؛ حتماً بیاید.")
-        claims = _hits(_DONE_RX, p) - _hits(_DONE_RX, raw)
-        if claims:
-            pr.append("ادعای انجام کار (" + "، ".join(sorted(claims)) + ") در پیام نبود؛ حذف شود.")
-        items = _hits(_ITEM_RX, p) - _hits(_ITEM_RX, raw)
-        if items:
-            pr.append("اقلام یا کالاهای (" + "، ".join(sorted(items)) + ") در پیام نبود؛ حذف شوند.")
-        return pr
-
-    out, allowed = write()
-    post, dropped = parse_out(out)
-    post = clean_post(post)
-    problems = find_problems(post, allowed)
-    if problems:                                   # فقط در صورت وجود ایراد، یک بار دیگر (در حالت عادی هیچ تماس اضافه‌ای نیست)
-        out2, allowed2 = write("\n\nتذکر: در تلاش قبلی این ایرادها بود: " + " ".join(problems) + " همین حالا درستش کن.")
-        post2, dropped2 = parse_out(out2)
-        post2 = clean_post(post2)
-        if len(find_problems(post2, allowed2)) <= len(problems):
-            post, allowed, dropped = post2, allowed2, dropped2
-    if len(post.strip()) < 80 or len(post.split("\n\n")) < 2:
-        raise RuntimeError("مدل متن کاملی تولید نکرد (پست خالی یا بسیار کوتاه بود).")
-    left = find_problems(post, allowed)
-    warns = ["⚠️ " + x for x in left]
-    if who:                                        # جمله‌ی ثابت فاتحه، قبل از بند دعا
-        post = insert_fateha(post, who)
-    final = post
-    if kind == "appeal":                           # اطلاعات پرداخت: ثابت و بدون دخالت مدل
-        extra_block = match["extra"] if match else _tpl_data().get("default_extra", "")
-        if extra_block:
-            final += "\n\n" + extra_block
-        if "💳" in extra_block and not (CARD in final and USSD in final):
-            warns.append("⚠️ شماره کارت یا کد دستوری در پست کامل نیست؛ حتماً بررسی کنید.")
+    scen = f["scenario"]
+    T, occ_msg = usable_templates(raw)
+    occ_req = occasions_in(raw)
+    query = " ".join([raw, f["topic"], f["purpose"] or ""])
+    who = memorial_who(f["memorial"])
+    warns = []
+    t = pick_template(scen, T, query)
+    matched = t is not None
+    extra_block = ""
+    if scen == "received":
+        if not t:
+            t = fallback_template("received", T, "فاتحه برای درگذشتگان" if who else "کمک مالی") or fallback_template("received", T, "کمک مالی")
+        if not t:
+            raise RuntimeError("الگوی دریافت کمک پیدا نشد.")
+        if not f["gift"] and not f["purpose"]:
+            warns.append("⚠️ در پیام مبلغ یا کالا پیدا نشد؛ جمله‌ی خبر را بررسی کنید.")
+        title = t["title"]
+        body = (news_sentence(f, raw) + " " + reflection(t["body"])).strip()
+        dua = t["dua"]
+        thanks = (t.get("thanks") or "").replace("خیرین گرامی", "خیر گرامی")
+        parts = [title, body] + ([FATEHA_TMPL.format(who=who.strip(" .،:؛"))] if who else []) + [dua] + ([thanks] if thanks else [])
+        final = "\n\n".join(parts)
+    else:
+        extra = ""
+        out_t = out_b = out_d = None
+        for attempt in range(2):
+            if matched:
+                body = adapt_body(t, raw, extra)
+                text_check = body
+            else:
+                ex = [x for x in T if scenario_of(x) == scen]
+                ex = random.sample(ex, min(3, len(ex)))
+                if not ex:
+                    raise RuntimeError("نمونه‌ی مناسب برای این نوع پیام پیدا نشد.")
+                raw_out = write_new(ex, scen, raw, extra)
+                paras = [p.strip() for p in re.split(r"\n\s*\n", raw_out.strip()) if p.strip()]
+                if len(paras) < 3:
+                    raise RuntimeError("مدل سه بندِ عنوان، متن و دعا را تحویل نداد.")
+                out_t, body, out_d = paras[0], paras[1], paras[2]
+                text_check = "\n".join(paras)
+            probs = _problems(text_check, raw, occ_msg, occ_req)
+            if not probs or attempt == 1:
+                break
+            extra = "\n\nتذکر: در تلاش قبلی این ایرادها بود: " + "؛ ".join(probs) + ". درستش کن."
+        left = _problems(text_check, raw, occ_msg, occ_req)
+        warns += ["⚠️ " + x + "؛ قبل از انتشار بررسی کنید." for x in left]
+        body = strip_fateha(_strip_payment_lines(digits_to_words(body.strip())))
+        if matched:
+            title, dua, thanks = t["title"], t["dua"], (t.get("thanks") or "")
+        else:
+            title, dua = digits_to_words(out_t), digits_to_words(out_d)
+            thanks = next((x.get("thanks") for x in ex if x.get("thanks")), "") if scen != "appeal" else ""
+            if _title_bad(title):
+                warns.append("⚠️ عنوان پست شکل استاندارد ندارد؛ بررسی کنید.")
+        parts = [title, body] + ([FATEHA_TMPL.format(who=who.strip(" .،:؛"))] if who else []) + [dua] + ([thanks] if thanks else [])
+        final = "\n\n".join(parts)
+        if scen == "appeal":                           # اطلاعات پرداخت: ثابت و بدون دخالت مدل
+            extra_block = t["extra"] if matched else _tpl_data().get("default_extra", "")
+            if extra_block:
+                final += "\n\n" + extra_block
+    if "💳" in extra_block and not (CARD in final and USSD in final):
+        warns.append("⚠️ شماره کارت یا کد دستوری در پست کامل نیست؛ حتماً بررسی کنید.")
     final += "\n\n" + FOOTER
-    src = f"الگوی «{match['topic']}»" if match else "پست تازه با الگوگیری از نمونه‌ها"
-    src += f" | وضعیت: {SCEN_LABEL[scen].split(' (')[0]}"
-    if who:
-        src += f" | فاتحه برای «{who}»"
-    if dropped and dropped.strip() not in ("ندارد", "-", "ندارم"):
-        src += "\n🧹 حذف‌شده از الگو: " + " ".join(dropped.split())[:280]
+    src = (f"الگوی «{t['topic']}»" if matched or scen == "received" else "پست تازه با الگوگیری از نمونه‌ها") + \
+          f" | وضعیت: {SCEN_LABEL[scen]} | مدل: {LAST_MODEL}\n📋 {facts_line(f)}"
     return final, ("\n".join(warns) or None, src)
+
+# ----- آزمایش مدل‌ها: مالک در بله «/models» می‌فرستد -----
+def selftest():
+    sample = "کمک 500 هزار تومان از طرف سید بزرگوار از منطقه سجاد شهر به مناسبت ایام فاطمیه"
+    lines = ["🧪 آزمایش مدل‌ها (به ترتیب اولویت)"]
+    for prov, mdl in _chain():
+        t0 = time.time()
+        try:
+            t = _call_one(prov, mdl, EXTRACT_PROMPT.replace("@@MSG@@", sample), 0.1, "low", 700)
+            m = re.search(r"\{.*\}", t, re.S)
+            j = json.loads(m.group(0))
+            got = " | ".join(f"{k}: {j.get(k)}" for k in ("scenario", "donor", "place", "gift", "occasion"))
+            dua = _call_one(prov, mdl, "یک دعای کوتاه فارسی (دو جمله) برای سلامتی و برکت زندگی یک خیر بنویس. فقط خود دعا.", 0.7, "low", 300)
+            lines.append(f"✅ {prov}/{mdl} ({time.time() - t0:.0f}s)\n   {got}\n   دعا: {dua[:140]}")
+        except Exception as ex:
+            lines.append(f"❌ {prov}/{mdl}: {str(ex)[:110]}")
+    if len(lines) == 1:
+        lines.append("هیچ کلیدی تنظیم نشده است.")
+    return "\n".join(lines)
 
 def handle_bundle(b, st):
     """چند پیام پشت‌سرهم یک فرستنده (متن‌ها و عکس‌ها، به هر ترتیب) = یک پست."""
@@ -795,6 +879,11 @@ def poll():
                 m = u["message"]
                 if m["from"]["id"] not in ALLOWED:
                     done.add(uid)
+                    continue
+                if m["from"]["id"] == OWNER and (m.get("text") or "").strip().lower() in ("/models", "/test"):
+                    done.add(uid)
+                    tell_owner("⏳ در حال آزمایش مدل‌ها؛ چند دقیقه صبر کنید...")
+                    tell_owner(selftest())
                     continue
                 if m["from"]["id"] == OWNER:
                     rt = m.get("reply_to_message") or {}
@@ -909,7 +998,7 @@ def hadith():
         prompt = """یک حدیث معتبر و مشهور از معصومین علیهم‌السلام درباره نیکوکاری، انفاق، کمک به دیگران یا شاد کردن دل مؤمن سرچ کن و پیشنهاد بده.
 فقط حدیثی بیاور که مطمئنی صحیح و مشهور است. متن عربی (اختیاری)، ترجمه فارسی، و منبع دقیق (کتاب، جلد، صفحه/باب) بنویس. اگر مطمئن نیستی، نیاور.
 فقط JSON: {"text":"ترجمه فارسی","source":"منبع دقیق","narrator":"معصوم گوینده"}"""
-        h = ai(prompt, js=True, model=HADITH_MODEL)
+        h = ai(prompt, js=True)
         text = f"📖 حدیث امروز\n\n«{h['text']}»\n\n🗣 {h.get('narrator','')}\n📚 منبع: {h['source']}\n\n{FOOTER}"
         deliver(text, force_review=True, st=st,
                 note="⚠️ فهرست حدیث‌های تأییدشده خالی است. این حدیث را هوش مصنوعی پیشنهاد داده؛ حتماً منبعش را بررسی کنید.")
